@@ -10,7 +10,7 @@ The current LAN protocol uses unencrypted HTTP. Use RelayPrint only on a trusted
 
 Do not disclose vulnerabilities, exploit details, credentials, pairing data, print documents, or unsanitized logs in a public issue.
 
-After this repository enables GitHub private vulnerability reporting, use **Security → Report a vulnerability**. Before that is available, contact the maintainer through a private channel listed on their GitHub profile. If no private channel is available, open a public issue containing only a request for private security contact and no vulnerability details.
+Use GitHub private vulnerability reporting under **Security → Report a vulnerability**. If GitHub makes that surface unavailable, contact the maintainer through a private channel listed on their GitHub profile. Never place vulnerability details in a public issue.
 
 Include the affected version or commit, operating systems, impact, reproduction steps, and a minimal proof of concept when safe. Remove hostnames, IP addresses, device IDs, capability tokens, pairing codes, document names, and document contents from supporting material.
 

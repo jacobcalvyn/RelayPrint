@@ -26,4 +26,11 @@ The Apache License 2.0 permits modification and redistribution under its terms. 
 
 ## Updating a fork
 
-Add the upstream repository as a separate remote after the public URL exists, fetch it, and merge or rebase intentionally. Never place GitHub tokens, signing credentials, or release secrets in remote URLs, source files, issue attachments, or CI logs.
+Add the upstream repository as a separate remote, then fetch and merge or rebase intentionally:
+
+```bash
+git remote add upstream https://github.com/jacobcalvyn/RelayPrint.git
+git fetch upstream
+```
+
+Never place GitHub tokens, signing credentials, or release secrets in remote URLs, source files, issue attachments, or CI logs.

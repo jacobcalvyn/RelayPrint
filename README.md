@@ -3,7 +3,7 @@
 RelayPrint is a Windows and macOS desktop application for sharing one or more locally installed printers across a LAN with explicit pairing and per-printer authorization. Every installation can act as a host, a client, or both.
 
 > [!WARNING]
-> RelayPrint is alpha software. The source is being prepared for public collaboration, but the current LAN transport is not suitable for hostile or untrusted networks. Do not treat locally built installers as production releases.
+> RelayPrint is alpha software. The source is publicly available for collaboration, but the current LAN transport is not suitable for hostile or untrusted networks. Do not treat locally built installers as production releases.
 
 ## Current milestone
 

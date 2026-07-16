@@ -1,12 +1,12 @@
 # Open-source readiness
 
-Status: ready for maintainer review before Git initialization and publication. This is not approval for a public binary release.
+Status: source published at [github.com/jacobcalvyn/RelayPrint](https://github.com/jacobcalvyn/RelayPrint). This is not approval for a public binary release.
 
-## Local preparation completed
+## Publication safeguards
 
 - Apache License 2.0, NOTICE, contribution guide, fork guide, security policy, and code of conduct are present.
 - Development builds use `RelayPrint Development` or `RELAYPRINT_USER_DATA_DIR`, protecting installed RelayPrint state from source builds and forks.
-- GitHub CI, CodeQL, Dependabot, issue forms, and the pull request template are prepared locally. Third-party actions are pinned to immutable commit SHAs and workflow permissions are minimal.
+- GitHub CI, CodeQL, Dependabot, issue forms, and the pull request template are present. Third-party actions are pinned to immutable commit SHAs and workflow permissions are minimal.
 - `.gitignore`, `.gitattributes`, `.editorconfig`, and `npm run check:public` exclude or detect common runtime data, credentials, signing files, logs, generated binaries, and local tooling artifacts.
 - The documented contributor baseline matches the dependency baseline: Node.js 22.12 or newer and Go 1.25 or newer.
 
@@ -27,15 +27,15 @@ Local verification performed on 2026-07-16:
 
 Dependency licenses are permissive or attribution-based, including MIT, ISC, BSD, Apache-2.0, BlueOak, Python-2.0, CC-BY-4.0, 0BSD, and WTFPL variants. Before distributing public installers, generate and ship a complete third-party attribution bundle rather than relying only on this source-level audit.
 
-## Remaining source-publication decisions
+## Repository status
 
-1. Confirm the GitHub owner, repository name, visibility, and final copyright holder wording.
-2. Review all files that will enter the initial commit, especially screenshots and documentation, for personal device names, IP addresses, and private logs.
-3. Initialize Git only after that review; create the initial commit without generated artifacts.
-4. After publication, enable private vulnerability reporting, secret scanning, dependency alerts, and branch protection in repository settings.
-5. Let CI and CodeQL pass on the public repository before accepting contributions.
+- The repository is public under `jacobcalvyn/RelayPrint`, with `main` as the default branch.
+- The initial commit excludes generated binaries, runtime databases, logs, browser artifacts, and local configuration.
+- Private vulnerability reporting, secret scanning, push protection, dependency alerts, and automated security updates are enabled.
+- CI and CodeQL must pass on GitHub before the first contribution is merged.
+- Branch protection should be configured after the required check names are confirmed by their first successful runs.
 
-No Git repository, commit, remote, release, or GitHub setting was created during this preparation phase.
+No public installer, release, or release tag has been created.
 
 ## Public binary release blockers
 
