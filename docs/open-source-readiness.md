@@ -32,8 +32,8 @@ Dependency licenses are permissive or attribution-based, including MIT, ISC, BSD
 - The repository is public under `jacobcalvyn/RelayPrint`, with `main` as the default branch.
 - The initial commit excludes generated binaries, runtime databases, logs, browser artifacts, and local configuration.
 - Private vulnerability reporting, secret scanning, push protection, dependency alerts, and automated security updates are enabled.
-- CI and CodeQL must pass on GitHub before the first contribution is merged.
-- Branch protection should be configured after the required check names are confirmed by their first successful runs.
+- CI and CodeQL pass on GitHub for Windows, macOS, Linux, Go, and JavaScript/TypeScript.
+- `main` branch protection requires those five checks, up-to-date branches, pull requests, and resolved conversations. Administrators are not enforced so maintainers retain an emergency bypass.
 
 No public installer, release, or release tag has been created.
 
