@@ -6,7 +6,7 @@ require (
 	github.com/OpenPrinting/goipp v1.2.0
 	github.com/grandcat/zeroconf v1.0.0
 	golang.org/x/net v0.55.0
-	golang.org/x/sys v0.45.0
+	golang.org/x/sys v0.47.0
 	modernc.org/sqlite v1.34.5
 )
 
