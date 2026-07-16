@@ -1,0 +1,26 @@
+{
+  "name": "relayprint",
+  "version": "0.1.19",
+  "private": true,
+  "license": "Apache-2.0",
+  "description": "Authorized peer-to-peer printer sharing for Windows and macOS",
+  "workspaces": [
+    "apps/desktop"
+  ],
+  "scripts": {
+    "build:agent": "node scripts/build-agent.mjs",
+    "build:agent:windows": "node scripts/build-agent.mjs windows-amd64",
+    "build": "npm run build:agent && npm --workspace @relayprint/desktop run build",
+    "dev": "npm run build:agent && npm --workspace @relayprint/desktop run dev",
+    "dev:web": "npm --workspace @relayprint/desktop run dev:web",
+    "check:public": "node scripts/check-public-tree.mjs",
+    "typecheck": "npm --workspace @relayprint/desktop run typecheck",
+    "test": "npm run test:agent && npm run test:ui",
+    "test:agent": "node scripts/test-agent.mjs",
+    "test:ui": "npm --workspace @relayprint/desktop run test",
+    "verify": "npm run check:public && npm run typecheck && npm test && npm run build"
+  },
+  "engines": {
+    "node": ">=22.12"
+  }
+}

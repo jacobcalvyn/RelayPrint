@@ -1,0 +1,34 @@
+{
+	NAME "RelayPrint driverless capability contract"
+	OPERATION Get-Printer-Attributes
+	GROUP operation-attributes-tag
+	ATTR charset attributes-charset utf-8
+	ATTR naturalLanguage attributes-natural-language en
+	ATTR uri printer-uri $uri
+	ATTR mimeMediaType document-format application/octet-stream
+	ATTR keyword requested-attributes all,media-col-database
+
+	STATUS successful-ok
+
+	EXPECT operations-supported WITH-VALUE 0x0002
+	EXPECT operations-supported WITH-VALUE 0x0004
+	EXPECT operations-supported WITH-VALUE 0x0005
+	EXPECT operations-supported WITH-VALUE 0x0006
+	EXPECT operations-supported WITH-VALUE 0x0008
+	EXPECT operations-supported WITH-VALUE 0x0009
+	EXPECT operations-supported WITH-VALUE 0x000a
+	EXPECT operations-supported WITH-VALUE 0x000b
+	EXPECT operations-supported WITH-VALUE 0x0039
+	EXPECT operations-supported WITH-VALUE 0x003b
+	EXPECT operations-supported WITH-VALUE 0x003c
+
+	EXPECT ipp-features-supported WITH-VALUE ipp-everywhere
+	EXPECT job-ids-supported WITH-VALUE true
+	EXPECT media-col-database OF-TYPE collection
+	EXPECT media-size-supported OF-TYPE collection
+	EXPECT printer-device-id OF-TYPE text
+	EXPECT printer-get-attributes-supported WITH-VALUE document-format
+	EXPECT printer-uuid OF-TYPE uri
+	EXPECT pwg-raster-document-resolution-supported OF-TYPE resolution
+	EXPECT pwg-raster-document-type-supported OF-TYPE keyword
+}

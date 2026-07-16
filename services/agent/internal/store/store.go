@@ -1,0 +1,1122 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"relayprint/services/agent/internal/identity"
+	"relayprint/services/agent/internal/model"
+)
+
+type Store struct {
+	db *sql.DB
+}
+
+var ErrActiveJobLimit = errors.New("active job limit reached")
+
+const (
+	deviceOnlineTTL          = 3 * time.Minute
+	staleDiscoveredRetention = 24 * time.Hour
+)
+
+func Open(path string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("create data directory: %w", err)
+	}
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	s := &Store{db: db}
+	if err := s.migrate(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) migrate() error {
+	const schema = `
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS printers (
+  id TEXT PRIMARY KEY,
+  system_name TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  host_device_id TEXT NOT NULL,
+  host_name TEXT NOT NULL,
+  owner_name TEXT NOT NULL,
+  address TEXT NOT NULL DEFAULT '',
+  ipp_uri TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL,
+  status TEXT NOT NULL,
+  shared INTEGER NOT NULL DEFAULT 0,
+  is_default INTEGER NOT NULL DEFAULT 0,
+  capabilities TEXT NOT NULL DEFAULT '[]',
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS devices (
+  id TEXT PRIMARY KEY,
+  owner_name TEXT NOT NULL,
+  hostname TEXT NOT NULL,
+  ip TEXT NOT NULL DEFAULT '',
+	  address TEXT NOT NULL DEFAULT '',
+	  fingerprint TEXT NOT NULL DEFAULT '',
+	  public_key TEXT NOT NULL DEFAULT '',
+	  catalog_token TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL,
+  access TEXT NOT NULL DEFAULT 'discovered',
+  printer_ids TEXT NOT NULL DEFAULT '[]',
+  last_seen TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS jobs (
+  id TEXT PRIMARY KEY,
+  printer_id TEXT NOT NULL,
+  printer_name TEXT NOT NULL,
+  owner_device_id TEXT NOT NULL,
+  owner_name TEXT NOT NULL,
+  document_name TEXT NOT NULL,
+  file_path TEXT NOT NULL DEFAULT '',
+  native_job_id TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  pages INTEGER NOT NULL DEFAULT 0,
+  copies INTEGER NOT NULL DEFAULT 1,
+  submitted_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  error TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS ipp_jobs (
+  job_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  relay_job_id TEXT NOT NULL UNIQUE,
+  printer_id TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS printer_grants (
+  printer_id TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  token TEXT NOT NULL UNIQUE,
+  revoked INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(printer_id, device_id)
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_printer_status ON jobs(printer_id, status, submitted_at);
+`
+	if _, err := s.db.Exec(schema); err != nil {
+		return err
+	}
+	// Existing development databases predate the remote IPP URI column.
+	if _, err := s.db.Exec(`ALTER TABLE printers ADD COLUMN ipp_uri TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+		return err
+	}
+	if _, err := s.db.Exec(`ALTER TABLE jobs ADD COLUMN native_job_id TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+		return err
+	}
+	if _, err := s.db.Exec(`ALTER TABLE devices ADD COLUMN catalog_token TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+		return err
+	}
+	if _, err := s.db.Exec(`ALTER TABLE devices ADD COLUMN public_key TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+		return err
+	}
+	// Discovery is not an incoming pairing request. Versions before 0.1.6
+	// stored both concepts as "pending", which made the UI offer false approval.
+	if _, err := s.db.Exec(`UPDATE devices SET access = 'discovered' WHERE access = 'pending'`); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Store) EnsureSelf(ownerName, hostname string) (model.SelfDevice, error) {
+	deviceID, err := s.setting("device_id")
+	if errors.Is(err, sql.ErrNoRows) {
+		deviceID, err = identity.RandomID("dev")
+		if err == nil {
+			err = s.setSetting("device_id", deviceID)
+		}
+	}
+	if err != nil {
+		return model.SelfDevice{}, err
+	}
+	publicKey, err := s.setting("identity_public")
+	if errors.Is(err, sql.ErrNoRows) {
+		var privateKey string
+		publicKey, privateKey, err = identity.GenerateKeyPair()
+		if err == nil {
+			err = s.setSetting("identity_public", publicKey)
+		}
+		if err == nil {
+			err = s.setSetting("identity_private", privateKey)
+		}
+	}
+	if err != nil {
+		return model.SelfDevice{}, err
+	}
+
+	storedOwner, err := s.setting("owner_name")
+	if errors.Is(err, sql.ErrNoRows) || strings.TrimSpace(storedOwner) == "" {
+		storedOwner = ownerName
+		err = s.setSetting("owner_name", storedOwner)
+	}
+	if err != nil {
+		return model.SelfDevice{}, err
+	}
+
+	pin, err := s.setting("pairing_pin")
+	if errors.Is(err, sql.ErrNoRows) {
+		pin, err = identity.PairingPIN()
+		if err == nil {
+			err = s.setSetting("pairing_pin", pin)
+		}
+	}
+	if err != nil {
+		return model.SelfDevice{}, err
+	}
+
+	return model.SelfDevice{
+		ID:          deviceID,
+		OwnerName:   storedOwner,
+		Hostname:    hostname,
+		Fingerprint: identity.Fingerprint(publicKey),
+		PublicKey:   publicKey,
+		PairingPIN:  pin,
+	}, nil
+}
+
+func (s *Store) UpdateOwner(owner string) error {
+	owner = strings.TrimSpace(owner)
+	if owner == "" || len(owner) > 80 {
+		return errors.New("owner name must contain 1-80 characters")
+	}
+	return s.setSetting("owner_name", owner)
+}
+
+func (s *Store) RotatePIN() (string, error) {
+	pin, err := identity.PairingPIN()
+	if err != nil {
+		return "", err
+	}
+	return pin, s.setSetting("pairing_pin", pin)
+}
+
+func (s *Store) setting(key string) (string, error) {
+	var value string
+	err := s.db.QueryRow(`SELECT value FROM settings WHERE key = ?`, key).Scan(&value)
+	return value, err
+}
+
+func (s *Store) SignIdentity(message []byte) (string, error) {
+	privateKey, err := s.setting("identity_private")
+	if err != nil {
+		return "", err
+	}
+	return identity.Sign(privateKey, message)
+}
+
+func (s *Store) setSetting(key, value string) error {
+	_, err := s.db.Exec(`INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
+	return err
+}
+
+func (s *Store) ReplaceLocalPrinters(self model.SelfDevice, printers []model.Printer) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().UTC().Format(time.RFC3339)
+	printerIDs := make([]string, 0, len(printers))
+	for _, printer := range printers {
+		printerIDs = append(printerIDs, printer.ID)
+	}
+	if len(printerIDs) == 0 {
+		if _, err := tx.Exec(`DELETE FROM printers WHERE source = 'local'`); err != nil {
+			return err
+		}
+	} else {
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(printerIDs)), ",")
+		args := make([]any, 0, len(printerIDs))
+		for _, id := range printerIDs {
+			args = append(args, id)
+		}
+		if _, err := tx.Exec(`DELETE FROM printers WHERE source = 'local' AND id NOT IN (`+placeholders+`)`, args...); err != nil {
+			return err
+		}
+	}
+	for _, printer := range printers {
+		caps, _ := json.Marshal(printer.Capabilities)
+		_, err = tx.Exec(`
+INSERT INTO printers(id, system_name, display_name, host_device_id, host_name, owner_name, address, ipp_uri, source, status, shared, is_default, capabilities, updated_at)
+VALUES(?, ?, ?, ?, ?, ?, '', '', 'local', ?, 0, 0, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+  system_name = excluded.system_name,
+  display_name = excluded.display_name,
+  host_device_id = excluded.host_device_id,
+  host_name = excluded.host_name,
+  owner_name = excluded.owner_name,
+  status = excluded.status,
+  capabilities = excluded.capabilities,
+  updated_at = excluded.updated_at`,
+			printer.ID, printer.SystemName, printer.DisplayName, self.ID, self.Hostname, self.OwnerName,
+			printer.Status, string(caps), now)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) UpsertDevice(device model.Device) error {
+	if device.Access == "" || device.Access == "pending" {
+		device.Access = "discovered"
+	}
+	if device.Access != "discovered" && device.Access != "allowed" && device.Access != "blocked" {
+		return errors.New("invalid device access")
+	}
+	ids, _ := json.Marshal(device.PrinterIDs)
+	_, err := s.db.Exec(`
+	INSERT INTO devices(id, owner_name, hostname, ip, address, fingerprint, public_key, catalog_token, status, access, printer_ids, last_seen)
+	VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(id) DO UPDATE SET
+	  owner_name = CASE WHEN devices.access IN ('allowed', 'blocked') AND excluded.access = 'discovered' THEN devices.owner_name ELSE excluded.owner_name END,
+	  hostname = CASE WHEN devices.access IN ('allowed', 'blocked') AND excluded.access = 'discovered' THEN devices.hostname ELSE excluded.hostname END,
+	  ip = CASE WHEN devices.access IN ('allowed', 'blocked') AND excluded.access = 'discovered' THEN devices.ip ELSE excluded.ip END,
+	  address = CASE WHEN devices.access IN ('allowed', 'blocked') AND excluded.access = 'discovered' THEN devices.address ELSE excluded.address END,
+	  fingerprint = CASE WHEN devices.access IN ('allowed', 'blocked') AND excluded.access = 'discovered' THEN devices.fingerprint ELSE excluded.fingerprint END,
+	  public_key = CASE WHEN devices.access IN ('allowed', 'blocked') AND excluded.access = 'discovered' THEN devices.public_key ELSE excluded.public_key END,
+	  catalog_token = CASE WHEN excluded.catalog_token <> '' THEN excluded.catalog_token ELSE devices.catalog_token END,
+	  status = CASE WHEN devices.access IN ('allowed', 'blocked') AND excluded.access = 'discovered' THEN devices.status ELSE excluded.status END,
+	  printer_ids = CASE WHEN devices.access IN ('allowed', 'blocked') AND excluded.access = 'discovered' THEN devices.printer_ids ELSE excluded.printer_ids END,
+	  last_seen = CASE WHEN devices.access IN ('allowed', 'blocked') AND excluded.access = 'discovered' THEN devices.last_seen ELSE excluded.last_seen END`,
+		device.ID, device.OwnerName, device.Hostname, device.IP, device.Address, device.Fingerprint, device.PublicKey, device.CatalogToken,
+		device.Status, device.Access, string(ids), device.LastSeen)
+	return err
+}
+
+func (s *Store) Device(id string) (model.Device, error) {
+	var device model.Device
+	var printerIDs string
+	err := s.db.QueryRow(`SELECT id, owner_name, hostname, ip, address, fingerprint, public_key, catalog_token, status, access, printer_ids, last_seen FROM devices WHERE id = ?`, id).Scan(
+		&device.ID, &device.OwnerName, &device.Hostname, &device.IP, &device.Address, &device.Fingerprint,
+		&device.PublicKey, &device.CatalogToken, &device.Status, &device.Access, &printerIDs, &device.LastSeen,
+	)
+	if err == nil {
+		_ = json.Unmarshal([]byte(printerIDs), &device.PrinterIDs)
+	}
+	return device, err
+}
+
+func (s *Store) UpsertRemotePrinters(device model.Device, printers []model.Printer) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := tx.Exec(`UPDATE printers SET status = 'offline', shared = 0, updated_at = ? WHERE source = 'remote' AND host_device_id = ?`, now, device.ID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM printers WHERE source = 'remote' AND host_device_id = ? AND shared = 0 AND system_name = ''`, device.ID); err != nil {
+		return err
+	}
+	printerIDs := make([]string, 0, len(printers))
+	for _, printer := range printers {
+		if printer.ID == "" || printer.IPPURI == "" {
+			continue
+		}
+		printerIDs = append(printerIDs, printer.ID)
+		caps, _ := json.Marshal(printer.Capabilities)
+		_, err = tx.Exec(`
+INSERT INTO printers(id, system_name, display_name, host_device_id, host_name, owner_name, address, ipp_uri, source, status, shared, is_default, capabilities, updated_at)
+VALUES(?, '', ?, ?, ?, ?, ?, ?, 'remote', ?, 1, 0, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+  display_name = excluded.display_name,
+  host_device_id = excluded.host_device_id,
+  host_name = excluded.host_name,
+  owner_name = excluded.owner_name,
+  address = excluded.address,
+  ipp_uri = excluded.ipp_uri,
+  status = excluded.status,
+  shared = 1,
+  capabilities = excluded.capabilities,
+  updated_at = excluded.updated_at`,
+			printer.ID, printer.DisplayName, device.ID, device.Hostname, device.OwnerName, device.IP, printer.IPPURI,
+			printer.Status, string(caps), now)
+		if err != nil {
+			return err
+		}
+	}
+	ids, _ := json.Marshal(printerIDs)
+	if _, err := tx.Exec(`UPDATE devices SET access = 'allowed', printer_ids = ?, last_seen = ? WHERE id = ?`, string(ids), now, device.ID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) SetPrinterShared(id string, shared bool) error {
+	result, err := s.db.Exec(`UPDATE printers SET shared = ?, updated_at = ? WHERE id = ? AND source = 'local'`, shared, time.Now().UTC().Format(time.RFC3339), id)
+	if err != nil {
+		return err
+	}
+	count, _ := result.RowsAffected()
+	if count == 0 {
+		return errors.New("local printer not found")
+	}
+	if shared {
+		var hostDeviceID string
+		if err := s.db.QueryRow(`SELECT host_device_id FROM printers WHERE id = ?`, id).Scan(&hostDeviceID); err != nil {
+			return err
+		}
+		if _, err := s.EnsurePrinterGrant(id, hostDeviceID); err != nil {
+			return err
+		}
+		rows, err := s.db.Query(`SELECT id FROM devices WHERE access = 'allowed'`)
+		if err != nil {
+			return err
+		}
+		deviceIDs := []string{}
+		for rows.Next() {
+			var deviceID string
+			if err := rows.Scan(&deviceID); err != nil {
+				rows.Close()
+				return err
+			}
+			deviceIDs = append(deviceIDs, deviceID)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		for _, deviceID := range deviceIDs {
+			if _, err := s.EnsurePrinterGrant(id, deviceID); err != nil {
+				return err
+			}
+		}
+	} else {
+		_, err = s.db.Exec(`UPDATE printer_grants SET revoked = 1 WHERE printer_id = ?`, id)
+		return err
+	}
+	return nil
+}
+
+func (s *Store) SetPrinterSystemName(id, systemName string) error {
+	result, err := s.db.Exec(`UPDATE printers SET system_name = ?, updated_at = ? WHERE id = ? AND source = 'remote'`, systemName, time.Now().UTC().Format(time.RFC3339), id)
+	if err != nil {
+		return err
+	}
+	count, _ := result.RowsAffected()
+	if count == 0 {
+		return errors.New("remote printer not found")
+	}
+	return nil
+}
+
+func (s *Store) Printer(id string) (model.Printer, error) {
+	var p model.Printer
+	var caps string
+	var legacyDefault bool
+	err := s.db.QueryRow(`SELECT id, system_name, display_name, host_device_id, host_name, owner_name, address, ipp_uri, source, status, shared, is_default, capabilities, updated_at FROM printers WHERE id = ?`, id).Scan(
+		&p.ID, &p.SystemName, &p.DisplayName, &p.HostDeviceID, &p.HostName, &p.OwnerName, &p.Address, &p.IPPURI, &p.Source, &p.Status, &p.Shared, &legacyDefault, &caps, &p.UpdatedAt,
+	)
+	if err == nil {
+		_ = json.Unmarshal([]byte(caps), &p.Capabilities)
+		if p.Capabilities == nil {
+			p.Capabilities = []string{}
+		}
+		p.CanInstall = p.IPPURI != ""
+	}
+	return p, err
+}
+
+func (s *Store) SetDeviceAccess(id, access string) error {
+	if access != "allowed" && access != "blocked" {
+		return errors.New("invalid device access")
+	}
+	var current string
+	if err := s.db.QueryRow(`SELECT access FROM devices WHERE id = ?`, id).Scan(&current); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("device not found")
+		}
+		return err
+	}
+	if current == "discovered" {
+		return errors.New("device must complete pairing before printer access can change")
+	}
+	if access == "allowed" && current != "blocked" {
+		return errors.New("only a blocked paired device can be restored")
+	}
+	if access == "blocked" && current != "allowed" {
+		return errors.New("only an allowed paired device can be blocked")
+	}
+	result, err := s.db.Exec(`UPDATE devices SET access = ? WHERE id = ?`, access, id)
+	if err != nil {
+		return err
+	}
+	count, _ := result.RowsAffected()
+	if count == 0 {
+		return errors.New("device not found")
+	}
+	if access == "blocked" {
+		_, err = s.db.Exec(`UPDATE printer_grants SET revoked = 1 WHERE device_id = ?`, id)
+		return err
+	}
+	if access == "allowed" {
+		return s.GrantSharedPrinters(id)
+	}
+	return nil
+}
+
+// CompleteDevicePairing is the only transition from discovery to authorized
+// printer access. Callers must validate the pairing code before invoking it.
+func (s *Store) CompleteDevicePairing(id string) error {
+	result, err := s.db.Exec(`UPDATE devices SET access = 'allowed' WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	count, _ := result.RowsAffected()
+	if count == 0 {
+		return errors.New("device not found")
+	}
+	return s.GrantSharedPrinters(id)
+}
+
+func (s *Store) InstalledRemoteQueuesForDevice(id string) ([]string, error) {
+	rows, err := s.db.Query(`SELECT system_name FROM printers WHERE source = 'remote' AND host_device_id = ? AND system_name <> '' ORDER BY system_name`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	queues := []string{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		queues = append(queues, name)
+	}
+	return queues, rows.Err()
+}
+
+// ForgetDevice removes local trust and metadata. The other computer keeps its
+// own relationship until the user forgets this computer there as well.
+func (s *Store) ForgetDevice(id string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec(`DELETE FROM devices WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	count, _ := result.RowsAffected()
+	if count == 0 {
+		return errors.New("device not found")
+	}
+	if _, err := tx.Exec(`UPDATE printer_grants SET revoked = 1 WHERE device_id = ?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM jobs WHERE printer_id IN (SELECT id FROM printers WHERE source = 'remote' AND host_device_id = ?)`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM printers WHERE source = 'remote' AND host_device_id = ?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// PruneStaleDiscovered removes discovery-only identities that have not been
+// seen recently. Paired and blocked devices are retained for explicit user
+// control and auditability.
+func (s *Store) PruneStaleDiscovered(now time.Time) (int64, error) {
+	cutoff := now.UTC().Add(-staleDiscoveredRetention).Format(time.RFC3339)
+	result, err := s.db.Exec(`DELETE FROM devices WHERE access = 'discovered' AND (last_seen = '' OR last_seen < ?)`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+func (s *Store) EnsurePrinterGrant(printerID, deviceID string) (string, error) {
+	var hostDeviceID string
+	var shared bool
+	if err := s.db.QueryRow(`SELECT host_device_id, shared FROM printers WHERE id = ? AND source = 'local'`, printerID).Scan(&hostDeviceID, &shared); err != nil {
+		return "", err
+	}
+	if !shared {
+		return "", errors.New("printer is not shared")
+	}
+	if deviceID != hostDeviceID {
+		var access string
+		if err := s.db.QueryRow(`SELECT access FROM devices WHERE id = ?`, deviceID).Scan(&access); err != nil {
+			return "", err
+		}
+		if access != "allowed" {
+			return "", errors.New("device is not allowed")
+		}
+	}
+	var token string
+	err := s.db.QueryRow(`SELECT token FROM printer_grants WHERE printer_id = ? AND device_id = ? AND revoked = 0`, printerID, deviceID).Scan(&token)
+	if err == nil {
+		return token, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	token, err = identity.Token()
+	if err != nil {
+		return "", err
+	}
+	_, err = s.db.Exec(`INSERT INTO printer_grants(printer_id, device_id, token, revoked, created_at) VALUES(?, ?, ?, 0, ?) ON CONFLICT(printer_id, device_id) DO UPDATE SET token = excluded.token, revoked = 0, created_at = excluded.created_at`, printerID, deviceID, token, time.Now().UTC().Format(time.RFC3339))
+	return token, err
+}
+
+func (s *Store) ValidatePrinterGrant(printerID, token string) (string, error) {
+	var deviceID string
+	err := s.db.QueryRow(`SELECT device_id FROM printer_grants WHERE printer_id = ? AND token = ? AND revoked = 0`, printerID, token).Scan(&deviceID)
+	return deviceID, err
+}
+
+// EnsureDeviceCatalogToken returns the durable capability used by one paired
+// device to refresh its shared-printer catalog without repeating pairing.
+func (s *Store) EnsureDeviceCatalogToken(deviceID string) (string, error) {
+	var access, token string
+	if err := s.db.QueryRow(`SELECT access, catalog_token FROM devices WHERE id = ?`, deviceID).Scan(&access, &token); err != nil {
+		return "", err
+	}
+	if access != "allowed" {
+		return "", errors.New("device is not allowed")
+	}
+	if token != "" {
+		return token, nil
+	}
+	generated, err := identity.Token()
+	if err != nil {
+		return "", err
+	}
+	result, err := s.db.Exec(`UPDATE devices SET catalog_token = ? WHERE id = ? AND access = 'allowed' AND catalog_token = ''`, generated, deviceID)
+	if err != nil {
+		return "", err
+	}
+	if count, _ := result.RowsAffected(); count > 0 {
+		return generated, nil
+	}
+	if err := s.db.QueryRow(`SELECT catalog_token FROM devices WHERE id = ? AND access = 'allowed'`, deviceID).Scan(&token); err != nil {
+		return "", err
+	}
+	if token == "" {
+		return "", errors.New("catalog token was not created")
+	}
+	return token, nil
+}
+
+// AuthorizeDeviceCatalog accepts the durable catalog capability. For upgrades
+// from older versions, an active per-printer capability can bootstrap it once.
+func (s *Store) AuthorizeDeviceCatalog(deviceID, token string) (string, bool, error) {
+	if token == "" {
+		return "", false, errors.New("missing catalog capability")
+	}
+	var access, catalogToken string
+	if err := s.db.QueryRow(`SELECT access, catalog_token FROM devices WHERE id = ?`, deviceID).Scan(&access, &catalogToken); err != nil {
+		return "", false, err
+	}
+	if access != "allowed" {
+		return "", false, errors.New("device is not allowed")
+	}
+	if catalogToken != "" && catalogToken == token {
+		return catalogToken, false, nil
+	}
+	var activeGrant int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM printer_grants WHERE device_id = ? AND token = ? AND revoked = 0`, deviceID, token).Scan(&activeGrant); err != nil {
+		return "", false, err
+	}
+	if activeGrant == 0 {
+		return "", false, errors.New("invalid catalog capability")
+	}
+	catalogToken, err := s.EnsureDeviceCatalogToken(deviceID)
+	return catalogToken, true, err
+}
+
+func (s *Store) GrantSharedPrinters(deviceID string) error {
+	rows, err := s.db.Query(`SELECT id FROM printers WHERE source = 'local' AND shared = 1`)
+	if err != nil {
+		return err
+	}
+	ids := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if _, err := s.EnsurePrinterGrant(id, deviceID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) CreateJob(job model.Job) error {
+	return s.createJob(job, 0)
+}
+
+func (s *Store) CreateJobLimited(job model.Job, maxActive int) error {
+	return s.createJob(job, maxActive)
+}
+
+func (s *Store) createJob(job model.Job, maxActive int) error {
+	if job.ID == "" {
+		id, err := identity.RandomID("job")
+		if err != nil {
+			return err
+		}
+		job.ID = id
+	}
+	if job.Copies < 1 {
+		job.Copies = 1
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	job.SubmittedAt = now
+	job.UpdatedAt = now
+	if job.Status == "" {
+		job.Status = "queued"
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if maxActive > 0 {
+		var active int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM jobs WHERE printer_id = ? AND owner_device_id = ? AND status IN ('held', 'queued', 'printing', 'stopped', 'cancelling')`, job.PrinterID, job.OwnerDeviceID).Scan(&active); err != nil {
+			return err
+		}
+		if active >= maxActive {
+			return ErrActiveJobLimit
+		}
+	}
+	var position int
+	_ = tx.QueryRow(`SELECT COUNT(*) + 1 FROM jobs WHERE printer_id = ? AND status IN ('held', 'queued', 'printing', 'stopped', 'cancelling')`, job.PrinterID).Scan(&position)
+	job.Position = position
+	_, err = tx.Exec(`INSERT INTO jobs(id, printer_id, printer_name, owner_device_id, owner_name, document_name, file_path, native_job_id, status, position, pages, copies, submitted_at, updated_at, error) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
+		job.ID, job.PrinterID, job.PrinterName, job.OwnerDeviceID, job.OwnerName, job.DocumentName, job.FilePath,
+		job.NativeJobID, job.Status, job.Position, job.Pages, job.Copies, job.SubmittedAt, job.UpdatedAt)
+	if err != nil {
+		return err
+	}
+	if err := recomputePositions(tx, job.PrinterID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) UpdateJobStatus(id, status, errorMessage string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var printerID string
+	if err := tx.QueryRow(`SELECT printer_id FROM jobs WHERE id = ?`, id).Scan(&printerID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE jobs SET status = ?, error = ?, updated_at = ? WHERE id = ?`, status, errorMessage, time.Now().UTC().Format(time.RFC3339), id); err != nil {
+		return err
+	}
+	if err := recomputePositions(tx, printerID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) UpdateJobStatusIfCurrent(id, currentStatus, status, errorMessage string) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var printerID string
+	if err := tx.QueryRow(`SELECT printer_id FROM jobs WHERE id = ?`, id).Scan(&printerID); err != nil {
+		return false, err
+	}
+	result, err := tx.Exec(`UPDATE jobs SET status = ?, error = ?, updated_at = ? WHERE id = ? AND status = ?`, status, errorMessage, time.Now().UTC().Format(time.RFC3339), id, currentStatus)
+	if err != nil {
+		return false, err
+	}
+	count, _ := result.RowsAffected()
+	if count == 0 {
+		return false, tx.Commit()
+	}
+	if err := recomputePositions(tx, printerID); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+func (s *Store) SetNativeJob(id, nativeJobID, status string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var printerID string
+	if err := tx.QueryRow(`SELECT printer_id FROM jobs WHERE id = ?`, id).Scan(&printerID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE jobs SET native_job_id = ?, status = ?, updated_at = ? WHERE id = ?`, nativeJobID, status, time.Now().UTC().Format(time.RFC3339), id); err != nil {
+		return err
+	}
+	if err := recomputePositions(tx, printerID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) SetNativeJobIfCurrent(id, currentStatus, nativeJobID, status string) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var printerID string
+	if err := tx.QueryRow(`SELECT printer_id FROM jobs WHERE id = ?`, id).Scan(&printerID); err != nil {
+		return false, err
+	}
+	result, err := tx.Exec(`UPDATE jobs SET native_job_id = ?, status = ?, error = '', updated_at = ? WHERE id = ? AND status = ?`, nativeJobID, status, time.Now().UTC().Format(time.RFC3339), id, currentStatus)
+	if err != nil {
+		return false, err
+	}
+	count, _ := result.RowsAffected()
+	if count == 0 {
+		return false, tx.Commit()
+	}
+	if err := recomputePositions(tx, printerID); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+func (s *Store) CreateIPPJob(relayJobID, printerID string) (int, error) {
+	result, err := s.db.Exec(`INSERT INTO ipp_jobs(relay_job_id, printer_id, created_at) VALUES(?, ?, ?)`, relayJobID, printerID, time.Now().UTC().Format(time.RFC3339))
+	if err != nil {
+		return 0, err
+	}
+	id, err := result.LastInsertId()
+	return int(id), err
+}
+
+func (s *Store) JobByIPPID(jobID int) (model.Job, error) {
+	var job model.Job
+	err := s.db.QueryRow(`
+SELECT j.id, j.printer_id, j.printer_name, j.owner_device_id, j.owner_name, j.document_name, j.file_path, j.native_job_id, j.status, j.position, j.pages, j.copies, j.submitted_at, j.updated_at, j.error
+FROM jobs j JOIN ipp_jobs i ON i.relay_job_id = j.id WHERE i.job_id = ?`, jobID).Scan(
+		&job.ID, &job.PrinterID, &job.PrinterName, &job.OwnerDeviceID, &job.OwnerName, &job.DocumentName, &job.FilePath, &job.NativeJobID, &job.Status, &job.Position, &job.Pages, &job.Copies, &job.SubmittedAt, &job.UpdatedAt, &job.Error,
+	)
+	return job, err
+}
+
+func (s *Store) AttachJobDocument(id, filePath string) error {
+	result, err := s.db.Exec(`UPDATE jobs SET file_path = ?, status = 'queued', updated_at = ? WHERE id = ? AND file_path = '' AND status = 'held'`, filePath, time.Now().UTC().Format(time.RFC3339), id)
+	if err != nil {
+		return err
+	}
+	count, _ := result.RowsAffected()
+	if count == 0 {
+		return errors.New("job does not accept another document")
+	}
+	return nil
+}
+
+func (s *Store) IPPJobID(relayJobID string) (int, error) {
+	var jobID int
+	err := s.db.QueryRow(`SELECT job_id FROM ipp_jobs WHERE relay_job_id = ?`, relayJobID).Scan(&jobID)
+	return jobID, err
+}
+
+func (s *Store) CancelJob(id string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var printerID string
+	if err := tx.QueryRow(`SELECT printer_id FROM jobs WHERE id = ?`, id).Scan(&printerID); err != nil {
+		return err
+	}
+	result, err := tx.Exec(`UPDATE jobs SET status = 'cancelled', error = '', position = 0, updated_at = ? WHERE id = ? AND status IN ('held', 'queued', 'printing', 'stopped', 'cancelling')`, time.Now().UTC().Format(time.RFC3339), id)
+	if err != nil {
+		return err
+	}
+	count, _ := result.RowsAffected()
+	if count == 0 {
+		return errors.New("active job not found")
+	}
+	if err := recomputePositions(tx, printerID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) CancelJobs(printerID, ownerDeviceID string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE jobs SET status = 'cancelled', error = '', position = 0, updated_at = ? WHERE printer_id = ? AND owner_device_id = ? AND status IN ('held', 'queued', 'printing', 'stopped', 'cancelling')`, time.Now().UTC().Format(time.RFC3339), printerID, ownerDeviceID); err != nil {
+		return err
+	}
+	if err := recomputePositions(tx, printerID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) Job(id string) (model.Job, error) {
+	var job model.Job
+	err := s.db.QueryRow(`SELECT id, printer_id, printer_name, owner_device_id, owner_name, document_name, file_path, native_job_id, status, position, pages, copies, submitted_at, updated_at, error FROM jobs WHERE id = ?`, id).Scan(
+		&job.ID, &job.PrinterID, &job.PrinterName, &job.OwnerDeviceID, &job.OwnerName, &job.DocumentName, &job.FilePath, &job.NativeJobID, &job.Status, &job.Position, &job.Pages, &job.Copies, &job.SubmittedAt, &job.UpdatedAt, &job.Error,
+	)
+	return job, err
+}
+
+func (s *Store) JobsForDevice(printerID, ownerDeviceID string) ([]model.Job, error) {
+	rows, err := s.db.Query(`SELECT id, printer_id, printer_name, owner_device_id, owner_name, document_name, status, position, pages, copies, submitted_at, updated_at, error FROM jobs WHERE printer_id = ? AND owner_device_id = ? ORDER BY submitted_at DESC LIMIT 100`, printerID, ownerDeviceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	jobs := []model.Job{}
+	for rows.Next() {
+		var job model.Job
+		if err := rows.Scan(&job.ID, &job.PrinterID, &job.PrinterName, &job.OwnerDeviceID, &job.OwnerName, &job.DocumentName, &job.Status, &job.Position, &job.Pages, &job.Copies, &job.SubmittedAt, &job.UpdatedAt, &job.Error); err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, job)
+	}
+	return jobs, rows.Err()
+}
+
+func (s *Store) ActiveJobCount(printerID, ownerDeviceID string) (int, error) {
+	var count int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM jobs WHERE printer_id = ? AND owner_device_id = ? AND status IN ('held', 'queued', 'printing', 'stopped', 'cancelling')`, printerID, ownerDeviceID).Scan(&count)
+	return count, err
+}
+
+func recomputePositions(tx *sql.Tx, printerID string) error {
+	rows, err := tx.Query(`SELECT id FROM jobs WHERE printer_id = ? AND status IN ('held', 'queued', 'printing', 'stopped', 'cancelling') ORDER BY submitted_at, id`, printerID)
+	if err != nil {
+		return err
+	}
+	ids := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE jobs SET position = 0 WHERE printer_id = ? AND status NOT IN ('held', 'queued', 'printing', 'stopped', 'cancelling')`, printerID); err != nil {
+		return err
+	}
+	for index, id := range ids {
+		if _, err := tx.Exec(`UPDATE jobs SET position = ? WHERE id = ?`, index+1, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) State(self model.SelfDevice) (model.State, error) {
+	printers, err := s.printers()
+	if err != nil {
+		return model.State{}, err
+	}
+	devices, err := s.devicesAt(time.Now().UTC())
+	if err != nil {
+		return model.State{}, err
+	}
+	jobs, err := s.jobs()
+	if err != nil {
+		return model.State{}, err
+	}
+	return model.State{Self: self, Printers: printers, Devices: devices, Jobs: jobs}, nil
+}
+
+func (s *Store) printers() ([]model.Printer, error) {
+	rows, err := s.db.Query(`SELECT id, system_name, display_name, host_device_id, host_name, owner_name, address, ipp_uri, source, status, shared, is_default, capabilities, updated_at FROM printers ORDER BY source, display_name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []model.Printer{}
+	for rows.Next() {
+		var p model.Printer
+		var caps string
+		var legacyDefault bool
+		if err := rows.Scan(&p.ID, &p.SystemName, &p.DisplayName, &p.HostDeviceID, &p.HostName, &p.OwnerName, &p.Address, &p.IPPURI, &p.Source, &p.Status, &p.Shared, &legacyDefault, &caps, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(caps), &p.Capabilities)
+		if p.Capabilities == nil {
+			p.Capabilities = []string{}
+		}
+		p.CanInstall = p.IPPURI != ""
+		items = append(items, p)
+	}
+	return items, rows.Err()
+}
+
+func (s *Store) devices() ([]model.Device, error) {
+	return s.devicesAt(time.Now().UTC())
+}
+
+func (s *Store) devicesAt(now time.Time) ([]model.Device, error) {
+	rows, err := s.db.Query(`SELECT id, owner_name, hostname, ip, address, fingerprint, public_key, catalog_token, status, access, printer_ids, last_seen FROM devices ORDER BY status DESC, owner_name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []model.Device{}
+	for rows.Next() {
+		var d model.Device
+		var ids string
+		if err := rows.Scan(&d.ID, &d.OwnerName, &d.Hostname, &d.IP, &d.Address, &d.Fingerprint, &d.PublicKey, &d.CatalogToken, &d.Status, &d.Access, &ids, &d.LastSeen); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(ids), &d.PrinterIDs)
+		if d.PrinterIDs == nil {
+			d.PrinterIDs = []string{}
+		}
+		lastSeen, parseErr := time.Parse(time.RFC3339, d.LastSeen)
+		recent := parseErr == nil && now.Sub(lastSeen) <= deviceOnlineTTL
+		if !recent {
+			d.Status = "offline"
+			if d.Access == "discovered" {
+				continue
+			}
+		}
+		items = append(items, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].Status != items[j].Status {
+			return items[i].Status == "online"
+		}
+		return items[i].OwnerName < items[j].OwnerName
+	})
+	return items, nil
+}
+
+func (s *Store) jobs() ([]model.Job, error) {
+	rows, err := s.db.Query(`SELECT id, printer_id, printer_name, owner_device_id, owner_name, document_name, native_job_id, status, position, pages, copies, submitted_at, updated_at, error FROM jobs ORDER BY submitted_at DESC LIMIT 200`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []model.Job{}
+	for rows.Next() {
+		var j model.Job
+		if err := rows.Scan(&j.ID, &j.PrinterID, &j.PrinterName, &j.OwnerDeviceID, &j.OwnerName, &j.DocumentName, &j.NativeJobID, &j.Status, &j.Position, &j.Pages, &j.Copies, &j.SubmittedAt, &j.UpdatedAt, &j.Error); err != nil {
+			return nil, err
+		}
+		items = append(items, j)
+	}
+	return items, rows.Err()
+}
+
+func (s *Store) SeedDemo(self model.SelfDevice) error {
+	state, err := s.State(self)
+	if err != nil {
+		return err
+	}
+	if len(state.Printers) > 0 || len(state.Devices) > 0 {
+		return nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	printers := []model.Printer{
+		{ID: "local_canon_g3010", SystemName: "Canon_G3010", DisplayName: "Canon G3010", Status: "ready", Capabilities: []string{"Color", "A4", "Duplex manual"}},
+		{ID: "local_epson_l3210", SystemName: "Epson_L3210", DisplayName: "Epson L3210", Status: "ready", Capabilities: []string{"Color", "A4"}},
+	}
+	if err := s.ReplaceLocalPrinters(self, printers); err != nil {
+		return err
+	}
+	if err := s.SetPrinterShared("local_canon_g3010", true); err != nil {
+		return err
+	}
+	remotePrinters := []model.Printer{
+		{ID: "remote_brother", SystemName: "Brother_HL_L2360D", DisplayName: "Brother HL-L2360D", HostDeviceID: "dev_finance", HostName: "PC-FINANCE-01", OwnerName: "Finance", Address: "192.168.1.42", Source: "remote", Status: "busy", Shared: true, Capabilities: []string{"Mono", "A4", "Duplex"}, UpdatedAt: now},
+	}
+	for _, p := range remotePrinters {
+		caps, _ := json.Marshal(p.Capabilities)
+		_, err = s.db.Exec(`INSERT OR REPLACE INTO printers(id, system_name, display_name, host_device_id, host_name, owner_name, address, source, status, shared, is_default, capabilities, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, 'remote', ?, 1, 0, ?, ?)`, p.ID, p.SystemName, p.DisplayName, p.HostDeviceID, p.HostName, p.OwnerName, p.Address, p.Status, string(caps), now)
+		if err != nil {
+			return err
+		}
+	}
+	devices := []model.Device{
+		{ID: "dev_finance", OwnerName: "Finance", Hostname: "PC-FINANCE-01", IP: "192.168.1.42", Address: "http://192.168.1.42:53843", Fingerprint: "C4:8A:17:29:53:11", Status: "online", Access: "allowed", PrinterIDs: []string{"remote_brother"}, LastSeen: now},
+		{ID: "dev_admin", OwnerName: "Admin", Hostname: "MAC-ADMIN", IP: "192.168.1.31", Address: "http://192.168.1.31:53843", Fingerprint: "8B:20:94:6D:10:72", Status: "online", Access: "discovered", PrinterIDs: []string{}, LastSeen: now},
+	}
+	for _, d := range devices {
+		if err := s.UpsertDevice(d); err != nil {
+			return err
+		}
+	}
+	jobs := []model.Job{
+		{ID: "job_demo_1", PrinterID: "remote_brother", PrinterName: "Brother HL-L2360D", OwnerDeviceID: self.ID, OwnerName: self.OwnerName, DocumentName: "Shipping-labels.pdf", Status: "printing", Pages: 12, Copies: 1},
+		{ID: "job_demo_2", PrinterID: "local_canon_g3010", PrinterName: "Canon G3010", OwnerDeviceID: "dev_finance", OwnerName: "Finance", DocumentName: "Monthly-report.pdf", Status: "queued", Pages: 8, Copies: 2},
+	}
+	for _, j := range jobs {
+		if err := s.CreateJob(j); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func StablePrinterID(deviceID, systemName string) string {
+	clean := strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
+			return r
+		}
+		return '_'
+	}, systemName)
+	parts := strings.Split(deviceID, "_")
+	prefix := parts[len(parts)-1]
+	if len(prefix) > 8 {
+		prefix = prefix[:8]
+	}
+	return "printer_" + prefix + "_" + strings.Trim(clean, "_")
+}
+
+func SortPrinters(items []model.Printer) {
+	sort.Slice(items, func(i, j int) bool { return items[i].DisplayName < items[j].DisplayName })
+}

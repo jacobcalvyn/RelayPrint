@@ -1,0 +1,157 @@
+package discovery
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/grandcat/zeroconf"
+
+	"relayprint/services/agent/internal/identity"
+	"relayprint/services/agent/internal/model"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return fn(request)
+}
+
+func TestEntryToDeviceHandlesNilEntry(t *testing.T) {
+	if device := entryToDevice(nil); device.ID != "" {
+		t.Fatalf("nil discovery entry produced a device: %#v", device)
+	}
+}
+
+func TestEntryToDeviceUsesPrivateIPv4Address(t *testing.T) {
+	entry := zeroconf.NewServiceEntry("Office", ServiceType, "local.")
+	entry.Port = 53843
+	entry.Text = []string{"id=dev_office", "owner=Office", "host=OFFICE-PC", "fp=AA:BB", "v=1"}
+	entry.AddrIPv4 = append(entry.AddrIPv4, []byte{192, 168, 1, 44})
+	device := entryToDevice(entry)
+	if device.ID != "dev_office" || device.Address != "http://192.168.1.44:53843" {
+		t.Fatalf("unexpected discovery device: %#v", device)
+	}
+}
+
+func TestDiscoveryPacketRequiresCompatibleIdentity(t *testing.T) {
+	service := &Service{self: model.SelfDevice{ID: "self", OwnerName: "Owner", Hostname: "HOST", Fingerprint: "self-fingerprint"}, lanPort: DefaultLANPort}
+	payload, err := json.Marshal(service.packetFor("announce"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet, err := parseDiscoveryPacket(payload)
+	if err != nil || packet.Device.ID != "self" || packet.Port != DefaultLANPort {
+		t.Fatalf("valid announcement was rejected: packet=%#v err=%v", packet, err)
+	}
+	packet.ProtocolVersion = ProtocolVersion + 1
+	payload, _ = json.Marshal(packet)
+	if _, err := parseDiscoveryPacket(payload); err == nil {
+		t.Fatal("incompatible discovery packet was accepted")
+	}
+}
+
+func TestBoundedSubnetHostsNeverScansMoreThanOneSlash24(t *testing.T) {
+	hosts := boundedSubnetHosts(net.ParseIP("10.42.7.19"), net.CIDRMask(16, 32))
+	if len(hosts) != 254 || hosts[0].String() != "10.42.7.1" || hosts[len(hosts)-1].String() != "10.42.7.254" {
+		t.Fatalf("unexpected bounded scan range: count=%d first=%v last=%v", len(hosts), hosts[0], hosts[len(hosts)-1])
+	}
+}
+
+func TestDiscoveryMulticastAddressUsesAdministrativelyScopedLocalRange(t *testing.T) {
+	group := net.ParseIP(discoveryMulticastAddress)
+	_, localScope, err := net.ParseCIDR("239.255.0.0/16")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if group == nil || !localScope.Contains(group) {
+		t.Fatalf("discovery group is outside IPv4 local scope: %q", discoveryMulticastAddress)
+	}
+}
+
+func TestSelectScanInterfacesUsesDefaultRouteAddressOnly(t *testing.T) {
+	interfaces := []lanInterface{
+		{iface: net.Interface{Index: 4, Name: "Wi-Fi"}, ip: net.ParseIP("10.20.30.40"), network: &net.IPNet{IP: net.ParseIP("10.20.30.0"), Mask: net.CIDRMask(24, 32)}},
+		{iface: net.Interface{Index: 8, Name: "Local Area Connection"}, ip: net.ParseIP("192.168.137.1"), network: &net.IPNet{IP: net.ParseIP("192.168.137.0"), Mask: net.CIDRMask(24, 32)}},
+	}
+	selected := selectScanInterfaces(interfaces, net.ParseIP("10.20.30.40"))
+	if len(selected) != 1 || selected[0].ip.String() != "10.20.30.40" {
+		t.Fatalf("default-route selection kept unrelated subnets: %#v", selected)
+	}
+	if candidates := scanCandidates(selected, 254); len(candidates) != 253 {
+		t.Fatalf("default-route scan generated %d candidates", len(candidates))
+	}
+}
+
+func TestProbeFailureClassification(t *testing.T) {
+	tests := []struct {
+		err  error
+		want string
+	}{
+		{err: context.DeadlineExceeded, want: "timeout"},
+		{err: errors.New("dial tcp: connect: connection refused"), want: "connection_refused"},
+		{err: errors.New("No connection could be made because the target machine actively refused it"), want: "connection_refused"},
+		{err: errors.New("dial tcp: no route to host"), want: "unreachable"},
+		{err: &probeError{kind: "invalid_identity", err: errors.New("invalid")}, want: "invalid_identity"},
+	}
+	for _, test := range tests {
+		if got := probeFailureKind(test.err); got != test.want {
+			t.Fatalf("classified %q as %q, want %q", test.err, got, test.want)
+		}
+	}
+}
+
+func TestFetchDeviceVerifiesAnnouncedIdentity(t *testing.T) {
+	publicKey, _, err := identity.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fingerprint := identity.Fingerprint(publicKey)
+	service := &Service{
+		self: model.SelfDevice{ID: "self"},
+		httpClient: &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			body := `{"device":{"id":"peer-1","ownerName":"Office","hostname":"OFFICE-PC","fingerprint":"` + fingerprint + `","publicKey":"` + publicKey + `"},"protocolVersion":2}`
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), Request: request}, nil
+		})},
+	}
+	expected := discoveryPacket{Type: "announce", ProtocolVersion: ProtocolVersion, Port: DefaultLANPort}
+	expected.Device.ID = "peer-1"
+	expected.Device.OwnerName = "Office"
+	expected.Device.Hostname = "OFFICE-PC"
+	expected.Device.Fingerprint = fingerprint
+	device, err := service.fetchDevice(context.Background(), net.ParseIP("192.168.1.44"), DefaultLANPort, &expected)
+	if err != nil || device.ID != "peer-1" || device.Address != "http://192.168.1.44:53843" {
+		t.Fatalf("verified endpoint was rejected: device=%#v err=%v", device, err)
+	}
+	expected.Device.Fingerprint = "different"
+	if _, err := service.fetchDevice(context.Background(), net.ParseIP("192.168.1.44"), DefaultLANPort, &expected); err == nil {
+		t.Fatal("mismatched announced identity was accepted")
+	}
+}
+
+func TestScanNowClearsDefaultPortVerificationCache(t *testing.T) {
+	service := &Service{
+		recent: map[string]time.Time{
+			"192.168.1.20:53843": time.Now(),
+			"192.168.1.21:61219": time.Now(),
+		},
+		scanNow: make(chan struct{}, 1),
+	}
+
+	service.ScanNow()
+	if _, exists := service.recent["192.168.1.20:53843"]; exists {
+		t.Fatal("manual scan kept the default-port verification cache")
+	}
+	if _, exists := service.recent["192.168.1.21:61219"]; !exists {
+		t.Fatal("manual scan cleared an unrelated advertised port")
+	}
+	if len(service.scanNow) != 1 {
+		t.Fatal("manual scan did not queue a subnet scan")
+	}
+}

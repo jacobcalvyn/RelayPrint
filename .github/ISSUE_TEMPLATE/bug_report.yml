@@ -1,0 +1,53 @@
+name: Bug report
+description: Report a reproducible RelayPrint problem
+title: "[Bug]: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Do not report security vulnerabilities here. Follow SECURITY.md and sanitize all logs.
+  - type: input
+    id: version
+    attributes:
+      label: RelayPrint version or commit
+      placeholder: 0.1.19 or commit SHA
+    validations:
+      required: true
+  - type: input
+    id: systems
+    attributes:
+      label: Host and client operating systems
+      placeholder: Windows 11 24H2 host, macOS 15.5 client
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction steps
+      description: Include discovery, pairing, printer model, queue installation, and sleep state when relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Sanitized evidence
+      description: Remove IP addresses, hostnames, device IDs, tokens, pairing codes, document names, and document contents.
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Safety check
+      options:
+        - label: I removed private data and this report does not describe an undisclosed vulnerability.
+          required: true

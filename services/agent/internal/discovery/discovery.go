@@ -1,0 +1,324 @@
+package discovery
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/grandcat/zeroconf"
+
+	"relayprint/services/agent/internal/model"
+)
+
+const (
+	ServiceType       = "_relayprint._tcp"
+	DefaultLANPort    = 53843
+	DiscoveryPort     = 53844
+	ProtocolVersion   = 2
+	verificationTTL   = 45 * time.Second
+	verificationLimit = 24
+)
+
+var errBrowseChannelClosed = errors.New("mDNS browse channel closed")
+
+type Events struct {
+	OnMethodStarted func(string)
+	OnMethodError   func(string, error)
+	OnEntry         func(model.Device, bool)
+}
+
+type Service struct {
+	server      *zeroconf.Server
+	udp         *udpDiscovery
+	cancel      context.CancelFunc
+	ctx         context.Context
+	self        model.SelfDevice
+	lanPort     int
+	onDevice    func(model.Device, string)
+	events      Events
+	scanNow     chan struct{}
+	methodsMu   sync.Mutex
+	methods     map[string]bool
+	recentMu    sync.Mutex
+	recent      map[string]time.Time
+	verifySlots chan struct{}
+	httpClient  *http.Client
+}
+
+func Start(parent context.Context, self model.SelfDevice, port int, onDevice func(model.Device, string), events Events) (*Service, error) {
+	ctx, cancel := context.WithCancel(parent)
+	service := &Service{
+		cancel:      cancel,
+		ctx:         ctx,
+		self:        self,
+		lanPort:     port,
+		onDevice:    onDevice,
+		events:      events,
+		scanNow:     make(chan struct{}, 1),
+		methods:     map[string]bool{},
+		recent:      map[string]time.Time{},
+		verifySlots: make(chan struct{}, verificationLimit),
+		httpClient:  discoveryHTTPClient(),
+	}
+
+	interfaces, interfaceErr := listLANInterfaces()
+	mdnsErr := service.startMDNS()
+	udpErr := interfaceErr
+	if interfaceErr == nil {
+		udpErr = service.startUDP(interfaces)
+		scanInterfaces, selectionReason := preferredScanInterfaces(interfaces)
+		log.Printf("event=discovery_scan_interfaces reason=%s eligible=%s selected=%s", selectionReason, formatLANInterfaces(interfaces), formatLANInterfaces(scanInterfaces))
+		if candidates := scanCandidates(scanInterfaces, 254); len(candidates) > 0 {
+			service.methodStarted("subnet-scan")
+			go service.scanLoop(candidates)
+		}
+	}
+
+	if service.server == nil && service.udp == nil && !service.hasHealthyMethod() {
+		cancel()
+		causes := make([]error, 0, 3)
+		if mdnsErr != nil {
+			causes = append(causes, fmt.Errorf("mDNS unavailable: %w", mdnsErr))
+		}
+		if udpErr != nil {
+			causes = append(causes, fmt.Errorf("UDP discovery unavailable: %w", udpErr))
+		}
+		if interfaceErr != nil {
+			causes = append(causes, fmt.Errorf("subnet discovery unavailable: %w", interfaceErr))
+		}
+		if len(causes) == 0 {
+			causes = append(causes, errors.New("no discovery method could start"))
+		}
+		return nil, errors.Join(causes...)
+	}
+	if mdnsErr != nil {
+		log.Printf("event=discovery_method_unavailable method=mdns error=%s", sanitizeLogValue(mdnsErr.Error()))
+	}
+	if udpErr != nil {
+		log.Printf("event=discovery_method_unavailable method=udp-multicast error=%s", sanitizeLogValue(udpErr.Error()))
+	}
+	return service, nil
+}
+
+func (s *Service) startMDNS() error {
+	txt := []string{
+		"id=" + s.self.ID,
+		"owner=" + s.self.OwnerName,
+		"host=" + s.self.Hostname,
+		"fp=" + s.self.Fingerprint,
+		"v=" + strconv.Itoa(ProtocolVersion),
+	}
+	server, err := zeroconf.Register(s.self.OwnerName+" — "+s.self.Hostname, ServiceType, "local.", s.lanPort, txt, nil)
+	if err != nil {
+		return fmt.Errorf("advertise RelayPrint: %w", err)
+	}
+	s.server = server
+	go s.browseMDNS()
+	return nil
+}
+
+func (s *Service) Close() {
+	s.cancel()
+	if s.udp != nil {
+		_ = s.udp.packet.Close()
+	}
+	if s.server != nil {
+		s.server.Shutdown()
+	}
+}
+
+func (s *Service) ScanNow() {
+	s.clearVerificationPort(DefaultLANPort)
+	if s.udp != nil {
+		go s.udp.announce("announce")
+	}
+	select {
+	case s.scanNow <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Service) clearVerificationPort(port int) {
+	s.recentMu.Lock()
+	defer s.recentMu.Unlock()
+	wanted := strconv.Itoa(port)
+	for endpoint := range s.recent {
+		_, endpointPort, err := net.SplitHostPort(endpoint)
+		if err == nil && endpointPort == wanted {
+			delete(s.recent, endpoint)
+		}
+	}
+}
+
+func (s *Service) browseMDNS() {
+	for s.ctx.Err() == nil {
+		browseCtx, cancel := context.WithCancel(s.ctx)
+		resolver, err := zeroconf.NewResolver(nil)
+		if err != nil {
+			cancel()
+			s.methodFailed("mdns", err)
+			if !waitForRetry(s.ctx) {
+				return
+			}
+			continue
+		}
+		entries := make(chan *zeroconf.ServiceEntry)
+		if err := resolver.Browse(browseCtx, ServiceType, "local.", entries); err != nil {
+			cancel()
+			s.methodFailed("mdns", err)
+			if !waitForRetry(s.ctx) {
+				return
+			}
+			continue
+		}
+		s.methodStarted("mdns")
+
+		restart := false
+		for !restart {
+			select {
+			case <-s.ctx.Done():
+				cancel()
+				return
+			case entry, ok := <-entries:
+				if !ok {
+					restart = true
+					s.methodFailed("mdns", errBrowseChannelClosed)
+					continue
+				}
+				device := entryToDevice(entry)
+				if ip := net.ParseIP(device.IP); device.ID != "" && ip != nil {
+					s.verifyAsync(ip, entry.Port, nil, "mdns")
+				}
+			}
+		}
+		cancel()
+		if !waitForRetry(s.ctx) {
+			return
+		}
+	}
+}
+
+func (s *Service) emit(device model.Device, method string) {
+	self := device.ID == s.self.ID
+	if s.events.OnEntry != nil {
+		s.events.OnEntry(device, self)
+	}
+	if !self && s.onDevice != nil {
+		s.onDevice(device, method)
+	}
+}
+
+func (s *Service) methodStarted(method string) {
+	s.methodsMu.Lock()
+	alreadyStarted := s.methods[method]
+	s.methods[method] = true
+	s.methodsMu.Unlock()
+	if !alreadyStarted {
+		log.Printf("event=discovery_method_started method=%s", method)
+		if s.events.OnMethodStarted != nil {
+			s.events.OnMethodStarted(method)
+		}
+	}
+}
+
+func (s *Service) methodFailed(method string, err error) {
+	s.methodsMu.Lock()
+	s.methods[method] = false
+	remaining := false
+	for _, healthy := range s.methods {
+		remaining = remaining || healthy
+	}
+	s.methodsMu.Unlock()
+	log.Printf("event=discovery_method_failed method=%s error=%s", method, sanitizeLogValue(err.Error()))
+	if !remaining && s.events.OnMethodError != nil {
+		s.events.OnMethodError(method, err)
+	}
+}
+
+func (s *Service) hasHealthyMethod() bool {
+	s.methodsMu.Lock()
+	defer s.methodsMu.Unlock()
+	for _, healthy := range s.methods {
+		if healthy {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) claimVerification(endpoint string) bool {
+	now := time.Now()
+	s.recentMu.Lock()
+	defer s.recentMu.Unlock()
+	if last, exists := s.recent[endpoint]; exists && now.Sub(last) < verificationTTL {
+		return false
+	}
+	s.recent[endpoint] = now
+	for key, last := range s.recent {
+		if now.Sub(last) > 5*verificationTTL {
+			delete(s.recent, key)
+		}
+	}
+	return true
+}
+
+func waitForRetry(ctx context.Context) bool {
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func entryToDevice(entry *zeroconf.ServiceEntry) model.Device {
+	if entry == nil {
+		return model.Device{}
+	}
+	txt := map[string]string{}
+	for _, pair := range entry.Text {
+		key, value, ok := strings.Cut(pair, "=")
+		if ok {
+			txt[key] = value
+		}
+	}
+	ip := ""
+	if len(entry.AddrIPv4) > 0 {
+		ip = entry.AddrIPv4[0].String()
+	} else if len(entry.AddrIPv6) > 0 {
+		ip = entry.AddrIPv6[0].String()
+	}
+	host := txt["host"]
+	if host == "" {
+		host = strings.TrimSuffix(entry.HostName, ".")
+	}
+	address := ""
+	if parsed := net.ParseIP(ip); parsed != nil {
+		address = "http://" + net.JoinHostPort(ip, strconv.Itoa(entry.Port))
+	}
+	return model.Device{
+		ID:          txt["id"],
+		OwnerName:   txt["owner"],
+		Hostname:    host,
+		IP:          ip,
+		Address:     address,
+		Fingerprint: txt["fp"],
+		Status:      "online",
+		Access:      "discovered",
+		PrinterIDs:  []string{},
+		LastSeen:    time.Now().UTC().Format(time.RFC3339),
+	}
+}
+
+func sanitizeLogValue(value string) string {
+	return strings.TrimSpace(strings.NewReplacer("\r", " ", "\n", " ").Replace(value))
+}

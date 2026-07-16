@@ -1,0 +1,261 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"os/user"
+	"path/filepath"
+	"runtime"
+	"syscall"
+	"time"
+
+	"relayprint/services/agent/internal/api"
+	"relayprint/services/agent/internal/discovery"
+	"relayprint/services/agent/internal/identity"
+	"relayprint/services/agent/internal/logging"
+	"relayprint/services/agent/internal/model"
+	"relayprint/services/agent/internal/networkdiag"
+	"relayprint/services/agent/internal/platform"
+	"relayprint/services/agent/internal/store"
+)
+
+func main() {
+	localPort := flag.Int("local-port", 0, "loopback control port; zero selects an available port")
+	lanPort := flag.Int("lan-port", 53843, "preferred LAN service port; zero selects an available port")
+	dataDir := flag.String("data-dir", defaultDataDir(), "agent data directory")
+	logDir := flag.String("log-dir", "", "diagnostic log directory; defaults to <data-dir>/logs")
+	localNetworkDeclared := flag.Bool("local-network-permission-declared", false, "the desktop bundle declares local network access")
+	demo := flag.Bool("demo", false, "seed explicit visual-development data")
+	devToken := flag.String("dev-token", "", "fixed local token for browser development only")
+	networkScopeFlag := flag.String("network-scope", "auto", "network exposure: auto, lan, or loopback")
+	flag.Parse()
+	networkScope, err := resolveNetworkScope(*networkScopeFlag, *demo, *devToken)
+	fatalIf(err)
+
+	log.SetPrefix("relayprint-agent: ")
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	if *logDir == "" {
+		*logDir = filepath.Join(*dataDir, "logs")
+	}
+	logWriter, err := logging.Open(filepath.Join(*logDir, "agent.log"), 5*1024*1024, 3)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "relayprint-agent: persistent logging unavailable: %v\n", err)
+	} else {
+		defer logWriter.Close()
+		log.SetOutput(io.MultiWriter(os.Stderr, logWriter))
+	}
+	log.Printf("event=agent_start version=0.1.19 os=%s arch=%s pid=%d", runtime.GOOS, runtime.GOARCH, os.Getpid())
+	log.Printf("event=agent_network_scope scope=%s requested=%s demo=%t dev_token=%t", networkScope, *networkScopeFlag, *demo, *devToken != "")
+
+	dataStore, err := store.Open(filepath.Join(*dataDir, "relayprint.db"))
+	fatalIf(err)
+	defer dataStore.Close()
+
+	hostname, err := os.Hostname()
+	fatalIf(err)
+	ownerName := hostname
+	if current, err := user.Current(); err == nil && current.Name != "" {
+		ownerName = current.Name
+	}
+	self, err := dataStore.EnsureSelf(ownerName, hostname)
+	fatalIf(err)
+	pruned, err := dataStore.PruneStaleDiscovered(time.Now().UTC())
+	fatalIf(err)
+	log.Printf("event=stale_devices_pruned count=%d", pruned)
+
+	system := platform.New()
+	refresh := func() error {
+		printers, err := system.ListPrinters(self.ID)
+		if err != nil {
+			return err
+		}
+		if err := dataStore.ReplaceLocalPrinters(self, printers); err != nil {
+			return err
+		}
+		state, err := dataStore.State(self)
+		if err != nil {
+			return err
+		}
+		for _, printer := range state.Printers {
+			if printer.Source != "remote" || printer.SystemName == "" {
+				continue
+			}
+			installed, err := system.IsInstalled(printer.SystemName)
+			if err != nil {
+				log.Printf("event=remote_printer_reconcile_failed printer_id=%s", printer.ID)
+				continue
+			}
+			if !installed {
+				if err := dataStore.SetPrinterSystemName(printer.ID, ""); err != nil {
+					return err
+				}
+				log.Printf("event=remote_printer_removed_externally printer_id=%s", printer.ID)
+			}
+		}
+		log.Printf("event=printer_refresh count=%d", len(printers))
+		return nil
+	}
+	if err := refresh(); err != nil {
+		log.Printf("initial printer refresh: %v", err)
+	}
+	if *demo {
+		fatalIf(dataStore.SeedDemo(self))
+	}
+
+	token := *devToken
+	if token == "" {
+		token, err = identity.Token()
+		fatalIf(err)
+	}
+
+	localListener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *localPort))
+	fatalIf(err)
+	var lanListener net.Listener
+	var network *networkdiag.Monitor
+	if networkScope == scopeLAN {
+		lanListener, err = listenLAN(*lanPort)
+		fatalIf(err)
+		network = networkdiag.New(lanListener.Addr().(*net.TCPAddr).Port, discovery.ServiceType, *localNetworkDeclared)
+	} else {
+		network = networkdiag.NewLoopback(discovery.ServiceType)
+	}
+	server, err := api.New(dataStore, system, self, refresh, filepath.Join(*dataDir, "spool"), *devToken != "", network)
+	fatalIf(err)
+	localHTTP := &http.Server{Handler: server.LocalHandler(token), ReadHeaderTimeout: 5 * time.Second}
+	go serve(localHTTP, localListener)
+	var lanHTTP *http.Server
+	actualLANPort := 0
+	if lanListener != nil {
+		lanHTTP = &http.Server{Handler: server.PublicHandler(), ReadHeaderTimeout: 5 * time.Second}
+		go serve(lanHTTP, lanListener)
+		actualLANPort = lanListener.Addr().(*net.TCPAddr).Port
+		log.Printf("event=lan_listener_bound network=%s requested_port=%d actual_address=%s", lanListener.Addr().Network(), *lanPort, lanListener.Addr().String())
+	} else {
+		log.Printf("event=lan_listener_disabled reason=loopback_scope")
+	}
+	log.Printf("event=agent_listening local_port=%d lan_port=%d device_id=%s", localListener.Addr().(*net.TCPAddr).Port, actualLANPort, self.ID)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server.RunBackground(ctx)
+	if networkScope == scopeLAN {
+		go monitorNetwork(ctx, network)
+		discoveryService, err := discovery.Start(ctx, self, actualLANPort, func(device model.Device, method string) {
+			server.ObserveDiscoveredDevice(device, method)
+			log.Printf("event=device_discovered method=%s device_id=%s address=%s", method, device.ID, device.Address)
+		}, discovery.Events{
+			OnMethodStarted: network.MarkDiscoveryStarted,
+			OnMethodError:   network.MarkDiscoveryError,
+			OnEntry: func(_ model.Device, isSelf bool) {
+				network.MarkEntry(isSelf)
+			},
+		})
+		if err != nil {
+			network.MarkDiscoveryUnavailable(err)
+		} else {
+			server.SetDiscoveryScan(discoveryService.ScanNow)
+			defer discoveryService.Close()
+		}
+	}
+
+	ready := map[string]any{
+		"type":     "ready",
+		"localUrl": "http://" + localListener.Addr().String(),
+		"lanPort":  actualLANPort,
+		"token":    token,
+		"deviceId": self.ID,
+		"pid":      os.Getpid(),
+	}
+	encoded, _ := json.Marshal(ready)
+	fmt.Println(string(encoded))
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	<-stop
+	log.Printf("event=agent_shutdown")
+	cancel()
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutdownCancel()
+	_ = localHTTP.Shutdown(shutdownCtx)
+	if lanHTTP != nil {
+		_ = lanHTTP.Shutdown(shutdownCtx)
+	}
+}
+
+type networkScope string
+
+const (
+	scopeLAN      networkScope = "lan"
+	scopeLoopback networkScope = "loopback"
+)
+
+func resolveNetworkScope(requested string, demo bool, devToken string) (networkScope, error) {
+	switch requested {
+	case "", "auto":
+		if demo || devToken != "" {
+			return scopeLoopback, nil
+		}
+		return scopeLAN, nil
+	case string(scopeLAN):
+		return scopeLAN, nil
+	case string(scopeLoopback):
+		return scopeLoopback, nil
+	default:
+		return "", fmt.Errorf("invalid network scope %q: expected auto, lan, or loopback", requested)
+	}
+}
+
+func serve(server *http.Server, listener net.Listener) {
+	if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
+		log.Printf("HTTP server: %v", err)
+	}
+}
+
+func listenLAN(preferredPort int) (net.Listener, error) {
+	listener, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", preferredPort))
+	if err == nil || preferredPort == 0 {
+		return listener, err
+	}
+	log.Printf("event=lan_port_fallback preferred_port=%d reason=unavailable", preferredPort)
+	return net.Listen("tcp", "0.0.0.0:0")
+}
+
+func monitorNetwork(ctx context.Context, monitor *networkdiag.Monitor) {
+	monitor.Check(ctx)
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			monitor.Check(ctx)
+		}
+	}
+}
+
+func fatalIf(err error) {
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+func defaultDataDir() string {
+	configDir, err := os.UserConfigDir()
+	if err != nil {
+		return filepath.Join(os.TempDir(), "relayprint")
+	}
+	name := "RelayPrint"
+	if runtime.GOOS == "linux" {
+		name = "relayprint"
+	}
+	return filepath.Join(configDir, name)
+}

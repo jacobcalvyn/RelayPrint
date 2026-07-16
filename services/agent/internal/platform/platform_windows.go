@@ -1,0 +1,260 @@
+//go:build windows
+
+package platform
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"relayprint/services/agent/internal/model"
+	"relayprint/services/agent/internal/store"
+)
+
+const (
+	windowsPrintBridgeURL   = "RELAYPRINT_WINDOWS_PRINT_BRIDGE_URL"
+	windowsPrintBridgeToken = "RELAYPRINT_WINDOWS_PRINT_BRIDGE_TOKEN"
+)
+
+type windowsSystem struct{}
+
+type windowsPrinter struct {
+	Name          string `json:"Name"`
+	PrinterStatus int    `json:"PrinterStatus"`
+}
+
+type printBridgeRequest struct {
+	PrinterName string `json:"printerName"`
+	FilePath    string `json:"filePath"`
+	Copies      int    `json:"copies"`
+}
+
+type printBridgeResponse struct {
+	OK    bool   `json:"ok"`
+	Error string `json:"error"`
+}
+
+func newSystem() System { return windowsSystem{} }
+
+func runPowerShell(script string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script).CombinedOutput()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return out, errors.New("PowerShell command timed out")
+	}
+	return out, err
+}
+
+func psLiteral(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+}
+
+func (windowsSystem) ListPrinters(deviceID string) ([]model.Printer, error) {
+	out, err := runPowerShell(`Get-CimInstance Win32_Printer | Select-Object Name,PrinterStatus | ConvertTo-Json -Compress`)
+	if err != nil {
+		return nil, fmt.Errorf("enumerate printers: %s", strings.TrimSpace(string(out)))
+	}
+	trimmed := strings.TrimSpace(string(out))
+	if trimmed == "" || trimmed == "null" {
+		return []model.Printer{}, nil
+	}
+	var printers []windowsPrinter
+	if strings.HasPrefix(trimmed, "{") {
+		var single windowsPrinter
+		if err := json.Unmarshal(out, &single); err != nil {
+			return nil, err
+		}
+		printers = []windowsPrinter{single}
+	} else if err := json.Unmarshal(out, &printers); err != nil {
+		return nil, err
+	}
+	items := make([]model.Printer, 0, len(printers))
+	for _, printer := range printers {
+		if isRelayPrintQueue(printer.Name) {
+			continue
+		}
+		status := "ready"
+		if printer.PrinterStatus == 7 {
+			status = "offline"
+		}
+		items = append(items, model.Printer{
+			ID:           store.StablePrinterID(deviceID, printer.Name),
+			SystemName:   printer.Name,
+			DisplayName:  printer.Name,
+			Status:       status,
+			Capabilities: []string{"System driver"},
+		})
+	}
+	store.SortPrinters(items)
+	return items, nil
+}
+
+func (windowsSystem) RemoveRemote(systemName string) error {
+	if !isRelayPrintQueue(systemName) {
+		return errors.New("refusing to remove a printer not installed by RelayPrint")
+	}
+	script := `Get-Printer -Name ` + psLiteral(systemName) + ` -ErrorAction Stop | Remove-Printer -ErrorAction Stop`
+	out, err := runPowerShell(script)
+	if err != nil {
+		return fmt.Errorf("remove remote printer: %s", strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (windowsSystem) IsInstalled(systemName string) (bool, error) {
+	if systemName == "" {
+		return false, nil
+	}
+	script := `$printer = Get-Printer -Name ` + psLiteral(systemName) + ` -ErrorAction SilentlyContinue; if ($null -ne $printer) { [Console]::Out.Write('true') } else { [Console]::Out.Write('false') }`
+	out, err := runPowerShell(script)
+	if err != nil {
+		return false, fmt.Errorf("query installed printer: %s", strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out)) == "true", nil
+}
+
+func (windowsSystem) OpenPrinterSettings() error {
+	out, err := runPowerShell(`Start-Process 'ms-settings:printers'`)
+	if err != nil {
+		return fmt.Errorf("open printer settings: %s", strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (windowsSystem) InstallRemote(displayName, ippURI string) (string, error) {
+	name := windowsRemoteQueueName(displayName, ippURI)
+	script := `Add-Printer -Name ` + psLiteral(name) + ` -IppURL ` + psLiteral(ippURI)
+	out, err := runPowerShell(script)
+	if err != nil {
+		return "", fmt.Errorf("install remote printer: %s", strings.TrimSpace(string(out)))
+	}
+	return name, nil
+}
+
+func (windowsSystem) ReconfigureRemote(systemName, displayName, previousIPPURI, ippURI string) error {
+	if !isRelayPrintQueue(systemName) {
+		return errors.New("refusing to update a printer not installed by RelayPrint")
+	}
+	script := `$name = ` + psLiteral(systemName) + `; $description = ` + psLiteral(remoteQueueDescription(displayName)) + `; $oldUri = ` + psLiteral(previousIPPURI) + `; $newUri = ` + psLiteral(ippURI) + `; ` +
+		`if ($oldUri -eq $newUri) { Set-Printer -Name $name -Comment $description -ErrorAction Stop } else { ` +
+		`Get-Printer -Name $name -ErrorAction Stop | Remove-Printer -ErrorAction Stop; ` +
+		`try { Add-Printer -Name $name -IppURL $newUri -ErrorAction Stop; Set-Printer -Name $name -Comment $description -ErrorAction Stop } ` +
+		`catch { $failure = $_.Exception.Message; if ($oldUri) { try { Add-Printer -Name $name -IppURL $oldUri -ErrorAction Stop } catch {} }; throw $failure } }`
+	out, err := runPowerShell(script)
+	if err != nil {
+		return fmt.Errorf("reconfigure remote printer: %s", strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (windowsSystem) Print(systemName, filePath string, copies int) (string, error) {
+	if copies != 1 {
+		return "", errors.New("Windows printing currently supports one copy per submitted job")
+	}
+	if !strings.EqualFold(filepath.Ext(filePath), ".pdf") {
+		return "", errors.New("Windows host accepts PDF print jobs only")
+	}
+	bridgeURL := strings.TrimSpace(os.Getenv(windowsPrintBridgeURL))
+	bridgeToken := strings.TrimSpace(os.Getenv(windowsPrintBridgeToken))
+	if bridgeURL == "" || bridgeToken == "" {
+		return "", errors.New("Windows PDF print bridge is unavailable; restart RelayPrint")
+	}
+
+	before, err := windowsSpoolerJobIDs(systemName)
+	if err != nil {
+		return "", fmt.Errorf("snapshot Windows print queue: %w", err)
+	}
+	detectorContext, stopDetector := context.WithCancel(context.Background())
+	defer stopDetector()
+	nativeJob := make(chan uint32, 1)
+	go detectNewWindowsPrintJob(detectorContext, systemName, before, nativeJob)
+
+	payload, err := json.Marshal(printBridgeRequest{PrinterName: systemName, FilePath: filePath, Copies: copies})
+	if err != nil {
+		return "", err
+	}
+	request, err := http.NewRequest(http.MethodPost, bridgeURL+"/print", bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	request.Header.Set("Authorization", "Bearer "+bridgeToken)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := (&http.Client{Timeout: 30 * time.Second}).Do(request)
+	if err != nil {
+		return "", fmt.Errorf("render PDF for Windows printer: %w", err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(response.Body, 64*1024))
+	if err != nil {
+		return "", fmt.Errorf("read print bridge response: %w", err)
+	}
+	var result printBridgeResponse
+	_ = json.Unmarshal(body, &result)
+	if response.StatusCode != http.StatusOK || !result.OK {
+		message := strings.TrimSpace(result.Error)
+		if message == "" {
+			message = fmt.Sprintf("print bridge failed with status %d", response.StatusCode)
+		}
+		return "", errors.New(message)
+	}
+
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case jobID := <-nativeJob:
+		return strconv.FormatUint(uint64(jobID), 10), nil
+	case <-timer.C:
+		return "", errors.New("Windows accepted the rendered PDF but no native spooler job was detected")
+	}
+}
+
+func detectNewWindowsPrintJob(ctx context.Context, systemName string, before map[uint32]bool, result chan<- uint32) {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		current, err := windowsSpoolerJobIDs(systemName)
+		if err == nil {
+			for jobID := range current {
+				if !before[jobID] {
+					select {
+					case result <- jobID:
+					default:
+					}
+					return
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (windowsSystem) JobStatus(systemName, nativeJobID string) (JobState, error) {
+	jobID, err := strconv.Atoi(nativeJobID)
+	if err != nil || jobID < 1 {
+		return JobState{}, errors.New("invalid native Windows print job id")
+	}
+	return windowsSpoolerJobState(systemName, uint32(jobID))
+}
+
+func (windowsSystem) Cancel(systemName, nativeJobID string) error {
+	jobID, err := strconv.Atoi(nativeJobID)
+	if err != nil || jobID < 1 {
+		return errors.New("invalid native Windows print job id")
+	}
+	return cancelWindowsSpoolerJob(systemName, uint32(jobID))
+}
