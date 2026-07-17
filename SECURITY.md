@@ -4,7 +4,7 @@
 
 RelayPrint is pre-release software. Security fixes are applied on a best-effort basis to the current default branch. Packaged alpha builds do not receive a guaranteed support window.
 
-The current LAN protocol uses unencrypted HTTP. Use RelayPrint only on a trusted private network until TLS pinning and operating-system credential storage are implemented. See [`docs/security-model.md`](docs/security-model.md) for the current trust boundaries and known release blockers.
+The current LAN protocol uses TLS 1.3 with a self-signed certificate bound to the installation's Ed25519 identity. Paired connections pin that public key, while capability tokens and the identity private key are encrypted using a Keychain- or DPAPI-protected master key. Initial pairing still uses a six-digit code rather than a PAKE, so use RelayPrint only on a trusted private network and verify unexpected device-identity changes. See [`docs/security-model.md`](docs/security-model.md) for the exact trust boundaries.
 
 ## Reporting a vulnerability
 

@@ -257,14 +257,14 @@ func TestPrinterSharingAndPermissions(t *testing.T) {
 
 func TestRemotePrinterIdentityCannotMoveBetweenHosts(t *testing.T) {
 	s := openTestStore(t)
-	hostA := model.Device{ID: "host_a", OwnerName: "A", Hostname: "HOST-A", Access: "allowed", Status: "online", LastSeen: time.Now().UTC().Format(time.RFC3339)}
-	hostB := model.Device{ID: "host_b", OwnerName: "B", Hostname: "HOST-B", Access: "allowed", Status: "online", LastSeen: time.Now().UTC().Format(time.RFC3339)}
+	hostA := model.Device{ID: "host_a", OwnerName: "A", Hostname: "HOST-A", Address: "https://192.168.1.20:53843", Access: "allowed", Status: "online", LastSeen: time.Now().UTC().Format(time.RFC3339)}
+	hostB := model.Device{ID: "host_b", OwnerName: "B", Hostname: "HOST-B", Address: "https://192.168.1.30:53843", Access: "allowed", Status: "online", LastSeen: time.Now().UTC().Format(time.RFC3339)}
 	for _, device := range []model.Device{hostA, hostB} {
 		if err := s.UpsertDevice(device); err != nil {
 			t.Fatal(err)
 		}
 	}
-	printer := model.Printer{ID: "shared_printer", DisplayName: "Office", IPPURI: "ipp://192.168.1.20:53843/ipp/shared_printer/token-a", Status: "ready"}
+	printer := model.Printer{ID: "shared_printer", DisplayName: "Office", Address: hostA.Address, IPPURI: "ipp://127.0.0.1:53845/ipp-bridge/host_a/shared_printer", RemoteToken: "token-a", Status: "ready"}
 	if err := s.UpsertRemotePrinters(hostA, []model.Printer{printer}); err != nil {
 		t.Fatal(err)
 	}
@@ -272,12 +272,13 @@ func TestRemotePrinterIdentityCannotMoveBetweenHosts(t *testing.T) {
 		t.Fatal(err)
 	}
 	stolen := printer
-	stolen.IPPURI = "ipp://192.168.1.30:53843/ipp/shared_printer/token-b"
+	stolen.Address = hostB.Address
+	stolen.RemoteToken = "token-b"
 	if err := s.UpsertRemotePrinters(hostB, []model.Printer{stolen}); !errors.Is(err, ErrPrinterIdentityConflict) {
 		t.Fatalf("second host reused a printer identity: %v", err)
 	}
 	stored, err := s.Printer(printer.ID)
-	if err != nil || stored.HostDeviceID != hostA.ID || stored.IPPURI != printer.IPPURI || stored.SystemName != "RelayPrint_Office" {
+	if err != nil || stored.HostDeviceID != hostA.ID || stored.IPPURI != printer.IPPURI || stored.RemoteToken != printer.RemoteToken || stored.SystemName != "RelayPrint_Office" {
 		t.Fatalf("printer ownership changed after conflict: %#v %v", stored, err)
 	}
 }
@@ -320,7 +321,7 @@ func TestCatalogCapabilityBootstrapsFromLegacyPrinterGrant(t *testing.T) {
 	stored.PrinterIDs = []string{printer.ID}
 	stored.PublicKey = "trusted-public-key"
 	stored.IP = "192.168.1.20"
-	stored.Address = "http://192.168.1.20:53843"
+	stored.Address = "https://192.168.1.20:53843"
 	stored.LastSeen = "2026-07-14T00:00:00Z"
 	if err := s.UpsertDevice(stored); err != nil {
 		t.Fatal(err)
@@ -332,7 +333,7 @@ func TestCatalogCapabilityBootstrapsFromLegacyPrinterGrant(t *testing.T) {
 	rediscovery.Fingerprint = "CHANGED"
 	rediscovery.PublicKey = "attacker-public-key"
 	rediscovery.IP = "192.168.1.99"
-	rediscovery.Address = "http://192.168.1.99:53843"
+	rediscovery.Address = "https://192.168.1.99:53843"
 	rediscovery.LastSeen = time.Now().UTC().Add(time.Minute).Format(time.RFC3339)
 	if err := s.UpsertDevice(rediscovery); err != nil {
 		t.Fatal(err)
@@ -371,6 +372,222 @@ func TestLegacyPendingDeviceMigratesToDiscovered(t *testing.T) {
 	}
 	if migrated.Access != "discovered" {
 		t.Fatalf("legacy pending device was not migrated: %#v", migrated)
+	}
+}
+
+func TestSensitiveValuesAreEncryptedAtRest(t *testing.T) {
+	t.Setenv("RELAYPRINT_SECRET_BACKEND", "file")
+	s := openTestStore(t)
+	self, err := s.EnsureSelf("Host", "HOST-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	printer := model.Printer{ID: "local_secure", SystemName: "Canon", DisplayName: "Canon", Status: "ready"}
+	if err := s.ReplaceLocalPrinters(self, []model.Printer{printer}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPrinterShared(printer.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	device := model.Device{ID: "client_secure", OwnerName: "Client", Hostname: "CLIENT", Access: "discovered", Status: "online", LastSeen: time.Now().UTC().Format(time.RFC3339)}
+	if err := s.UpsertDevice(device); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteDevicePairing(device.ID); err != nil {
+		t.Fatal(err)
+	}
+	grant, err := s.EnsurePrinterGrant(printer.ID, device.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := s.EnsureDeviceCatalogToken(device.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var privateCiphertext, grantCiphertext, catalogCiphertext string
+	if err := s.db.QueryRow(`SELECT value FROM settings WHERE key = 'identity_private'`).Scan(&privateCiphertext); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow(`SELECT token FROM printer_grants WHERE printer_id = ? AND device_id = ?`, printer.ID, device.ID).Scan(&grantCiphertext); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow(`SELECT catalog_token FROM devices WHERE id = ?`, device.ID).Scan(&catalogCiphertext); err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range map[string]string{"identity private key": privateCiphertext, "printer grant": grantCiphertext, "catalog token": catalogCiphertext} {
+		if !strings.HasPrefix(value, secretPrefix) {
+			t.Fatalf("%s was stored without encryption: %q", name, value)
+		}
+	}
+	if grantCiphertext == grant || catalogCiphertext == catalog {
+		t.Fatal("plaintext capability was stored in SQLite")
+	}
+}
+
+func TestSecretInputsTreatReservedPrefixAsOpaque(t *testing.T) {
+	t.Setenv("RELAYPRINT_SECRET_BACKEND", "file")
+	s := openTestStore(t)
+	token := secretPrefix + "host-controlled-token"
+	device := model.Device{
+		ID: "host_reserved_prefix", OwnerName: "Host", Hostname: "HOST-01", Address: "https://192.168.1.20:53843",
+		CatalogToken: token, Access: "allowed", Status: "online", LastSeen: time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := s.UpsertDevice(device); err != nil {
+		t.Fatal(err)
+	}
+	printer := model.Printer{
+		ID: "printer_reserved_prefix", DisplayName: "Office", Address: device.Address,
+		IPPURI: "ipp://127.0.0.1:53845/ipp-bridge/host_reserved_prefix/printer_reserved_prefix", RemoteToken: token, Status: "ready",
+	}
+	if err := s.UpsertRemotePrinters(device, []model.Printer{printer}); err != nil {
+		t.Fatal(err)
+	}
+
+	storedDevice, err := s.Device(device.ID)
+	if err != nil || storedDevice.CatalogToken != token {
+		t.Fatalf("reserved-prefix catalog token was not preserved as opaque data: %#v %v", storedDevice, err)
+	}
+	storedPrinter, err := s.Printer(printer.ID)
+	if err != nil || storedPrinter.RemoteToken != token {
+		t.Fatalf("reserved-prefix printer token was not preserved as opaque data: %#v %v", storedPrinter, err)
+	}
+	var catalogCiphertext, printerCiphertext string
+	if err := s.db.QueryRow(`SELECT catalog_token FROM devices WHERE id = ?`, device.ID).Scan(&catalogCiphertext); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow(`SELECT remote_token FROM printers WHERE id = ?`, printer.ID).Scan(&printerCiphertext); err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range map[string]string{"catalog token": catalogCiphertext, "printer token": printerCiphertext} {
+		if value == token || !strings.HasPrefix(value, secretPrefix) {
+			t.Fatalf("%s was not sealed as a fresh envelope: %q", name, value)
+		}
+	}
+}
+
+func TestSecretMigrationRepairsMalformedEnvelope(t *testing.T) {
+	t.Setenv("RELAYPRINT_SECRET_BACKEND", "file")
+	path := filepath.Join(t.TempDir(), "relayprint-secret-migration.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validDevice := model.Device{ID: "host_valid_envelope", CatalogToken: "valid-token", Access: "allowed", Status: "online", LastSeen: time.Now().UTC().Format(time.RFC3339)}
+	if err := s.UpsertDevice(validDevice); err != nil {
+		t.Fatal(err)
+	}
+	var validCiphertext string
+	if err := s.db.QueryRow(`SELECT catalog_token FROM devices WHERE id = ?`, validDevice.ID).Scan(&validCiphertext); err != nil {
+		t.Fatal(err)
+	}
+	malformed := secretPrefix + "not-a-valid-envelope"
+	brokenDevice := model.Device{
+		ID: "host_broken_envelope", OwnerName: "Host", Hostname: "HOST-02", Address: "https://192.168.1.21:53843",
+		Access: "allowed", Status: "online", LastSeen: time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := s.UpsertDevice(brokenDevice); err != nil {
+		t.Fatal(err)
+	}
+	brokenPrinter := model.Printer{
+		ID: "printer_broken_envelope", DisplayName: "Office", Address: brokenDevice.Address,
+		IPPURI: "ipp://127.0.0.1:53845/ipp-bridge/host_broken_envelope/printer_broken_envelope", RemoteToken: "initial-token", Status: "ready",
+	}
+	if err := s.UpsertRemotePrinters(brokenDevice, []model.Printer{brokenPrinter}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE devices SET catalog_token = ? WHERE id = ?`, malformed, brokenDevice.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE printers SET remote_token = ? WHERE id = ?`, malformed, brokenPrinter.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	repairedDevice, err := s.Device(brokenDevice.ID)
+	if err != nil || repairedDevice.CatalogToken != malformed {
+		t.Fatalf("malformed catalog envelope was not recovered: %#v %v", repairedDevice, err)
+	}
+	repairedPrinter, err := s.Printer(brokenPrinter.ID)
+	if err != nil || repairedPrinter.RemoteToken != malformed {
+		t.Fatalf("malformed printer envelope was not recovered: %#v %v", repairedPrinter, err)
+	}
+	var reopenedValidCiphertext, repairedCiphertext string
+	if err := s.db.QueryRow(`SELECT catalog_token FROM devices WHERE id = ?`, validDevice.ID).Scan(&reopenedValidCiphertext); err != nil {
+		t.Fatal(err)
+	}
+	if reopenedValidCiphertext != validCiphertext {
+		t.Fatal("valid secret envelope was encrypted a second time during migration")
+	}
+	if err := s.db.QueryRow(`SELECT catalog_token FROM devices WHERE id = ?`, brokenDevice.ID).Scan(&repairedCiphertext); err != nil {
+		t.Fatal(err)
+	}
+	if repairedCiphertext == malformed || !strings.HasPrefix(repairedCiphertext, secretPrefix) {
+		t.Fatalf("malformed envelope was not replaced with a sealed value: %q", repairedCiphertext)
+	}
+}
+
+func TestProtocolUpgradeRequiresPairingAgain(t *testing.T) {
+	t.Setenv("RELAYPRINT_SECRET_BACKEND", "file")
+	path := filepath.Join(t.TempDir(), "relayprint-upgrade.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	self, err := s.EnsureSelf("Client", "CLIENT-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldPIN := self.PairingPIN
+	device := model.Device{ID: "host_old", OwnerName: "Host", Hostname: "HOST-01", Address: "http://192.168.1.20:53843", Fingerprint: "AA:BB", Access: "discovered", Status: "online", LastSeen: time.Now().UTC().Format(time.RFC3339)}
+	if err := s.UpsertDevice(device); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteDevicePairing(device.ID); err != nil {
+		t.Fatal(err)
+	}
+	device.Access = "allowed"
+	device.CatalogToken = "old-catalog-token"
+	if err := s.UpsertDevice(device); err != nil {
+		t.Fatal(err)
+	}
+	remote := model.Printer{ID: "old_remote", DisplayName: "Old Remote", Address: device.Address, IPPURI: "ipp://192.168.1.20:53843/ipp/old_remote/old-printer-token", RemoteToken: "old-printer-token", Status: "ready"}
+	if err := s.UpsertRemotePrinters(device, []model.Printer{remote}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPrinterSystemName(remote.ID, "RelayPrint_Old"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE settings SET value = '2' WHERE key = 'lan_protocol_version'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	upgraded, err := s.Device(device.ID)
+	if err != nil || upgraded.Access != "discovered" || upgraded.Address != "" || upgraded.CatalogToken != "" {
+		t.Fatalf("old pairing survived protocol upgrade: %#v %v", upgraded, err)
+	}
+	upgradedPrinter, err := s.Printer(remote.ID)
+	if err != nil || upgradedPrinter.SystemName != "RelayPrint_Old" || upgradedPrinter.IPPURI != "" || upgradedPrinter.RemoteToken != "" || upgradedPrinter.Shared {
+		t.Fatalf("old remote capability survived protocol upgrade: %#v %v", upgradedPrinter, err)
+	}
+	newSelf, err := s.EnsureSelf("Client", "CLIENT-01")
+	if err != nil || newSelf.PairingPIN == oldPIN {
+		t.Fatalf("pairing code was not rotated during protocol upgrade: %#v %v", newSelf, err)
 	}
 }
 

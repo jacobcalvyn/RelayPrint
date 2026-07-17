@@ -40,6 +40,8 @@ describe("desktop lifecycle hardening", () => {
     expect(main).toContain('app.isPackaged ? "RelayPrint" : "RelayPrint Development"');
     expect(main).toContain("process.env.RELAYPRINT_USER_DATA_DIR?.trim()");
     expect(main).toContain('app.setPath("userData", userDataPath)');
+    expect(agentClient).toContain("if (!app.isPackaged)");
+    expect(agentClient).toContain('args.push("--ipp-proxy-port=0")');
   });
 
   it("prevents malformed legacy state from becoming an unrecoverable blank window", () => {

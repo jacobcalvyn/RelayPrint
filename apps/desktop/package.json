@@ -47,12 +47,32 @@
       "build/icon.png",
       "package.json"
     ],
+    "extraResources": [
+      {
+        "from": "../../LICENSE",
+        "to": "legal/LICENSE.txt"
+      },
+      {
+        "from": "../../NOTICE",
+        "to": "legal/NOTICE.txt"
+      },
+      {
+        "from": "../../THIRD_PARTY_NOTICES.txt",
+        "to": "legal/THIRD_PARTY_NOTICES.txt"
+      },
+      {
+        "from": "../../PRIVACY.md",
+        "to": "legal/PRIVACY.md"
+      }
+    ],
     "afterPack": "../../scripts/after-pack.mjs",
     "mac": {
       "category": "public.app-category.utilities",
       "icon": "build/icon.png",
-      "identity": "-",
-      "hardenedRuntime": false,
+      "hardenedRuntime": true,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "notarize": true,
       "extendInfo": {
         "NSLocalNetworkUsageDescription": "RelayPrint discovers authorized computers and shares printers on your local network.",
         "NSBonjourServices": [
@@ -84,7 +104,8 @@
           "to": "tray-icon.png"
         }
       ],
-      "target": ["dmg", "zip"]
+      "target": ["dmg", "zip"],
+      "artifactName": "RelayPrint-${version}-macos-${arch}.${ext}"
     },
     "win": {
       "extraResources": [
@@ -98,13 +119,15 @@
           "to": "tray-icon.png"
         }
       ],
-      "target": ["nsis"]
+      "target": ["nsis"],
+      "artifactName": "RelayPrint-${version}-windows-${arch}.${ext}"
     },
     "nsis": {
       "oneClick": false,
       "perMachine": true,
       "allowElevation": true,
       "allowToChangeInstallationDirectory": true,
+      "license": "../../LICENSE",
       "include": "build/installer.nsh"
     }
   }

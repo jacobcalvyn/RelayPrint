@@ -1,0 +1,265 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate release source
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check out source without credentials
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: "22.x"
+      - name: Validate tag, version, and protected branch ancestry
+        id: version
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          DESKTOP_VERSION=$(node -p "require('./apps/desktop/package.json').version")
+          test "$VERSION" = "$DESKTOP_VERSION"
+          test "$TAG_NAME" = "v$VERSION"
+          node -e 'const value = process.argv[1]; if (!/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*(?:\+[0-9A-Za-z.-]+)?$/.test(value)) process.exit(1)' "$VERSION"
+          git fetch --no-tags origin main
+          TAG_COMMIT=$(git rev-parse "${GITHUB_SHA}^{commit}")
+          git merge-base --is-ancestor "$TAG_COMMIT" origin/main
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  macos:
+    name: macOS arm64
+    needs: validate
+    environment: release-signing
+    runs-on: macos-14
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check out source without credentials
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: "22.x"
+          cache: npm
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: "1.25.12"
+          cache: true
+      - name: Install dependencies and verify source
+        run: |
+          npm ci
+          npm run generate:attributions
+          npm run verify
+      - name: Require signing and notarization credentials
+        env:
+          MAC_CERTIFICATE: ${{ secrets.MAC_CERTIFICATE }}
+          MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          test -n "$MAC_CERTIFICATE"
+          test -n "$MAC_CERTIFICATE_PASSWORD"
+          test -n "$APPLE_API_KEY_CONTENT"
+          test -n "$APPLE_API_KEY_ID"
+          test -n "$APPLE_API_ISSUER"
+          umask 077
+          printf '%s' "$APPLE_API_KEY_CONTENT" > "$RUNNER_TEMP/AuthKey.p8"
+      - name: Build signed and notarized packages
+        env:
+          CSC_LINK: ${{ secrets.MAC_CERTIFICATE }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ runner.temp }}/AuthKey.p8
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: npm --workspace @relayprint/desktop run dist -- --mac --arm64
+      - name: Notarize and staple disk image
+        env:
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          xcrun notarytool submit apps/desktop/release/RelayPrint-*.dmg --key "$RUNNER_TEMP/AuthKey.p8" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" --wait
+          xcrun stapler staple apps/desktop/release/RelayPrint-*.dmg
+      - name: Verify package contents and signatures
+        run: |
+          node scripts/verify-release.mjs apps/desktop/release/mac-arm64 apps/desktop/release/RelayPrint-*.dmg apps/desktop/release/RelayPrint-*.zip
+          codesign --verify --deep --strict --verbose=2 "apps/desktop/release/mac-arm64/RelayPrint.app"
+          codesign -dv --verbose=4 "apps/desktop/release/mac-arm64/RelayPrint.app" 2>&1 | grep "Authority=Developer ID Application"
+          xcrun stapler validate apps/desktop/release/RelayPrint-*.dmg
+      - name: Seal macOS artifact digests
+        run: |
+          cd apps/desktop/release
+          node ../../../scripts/verify-release.mjs RelayPrint-*.dmg RelayPrint-*.zip --write-checksums
+          mv SHA256SUMS.txt macos-SHA256SUMS.txt
+      - name: Attest macOS artifacts
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: |
+            apps/desktop/release/RelayPrint-*.dmg
+            apps/desktop/release/RelayPrint-*.zip
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: relayprint-macos-arm64
+          if-no-files-found: error
+          path: |
+            apps/desktop/release/RelayPrint-*.dmg
+            apps/desktop/release/RelayPrint-*.zip
+            apps/desktop/release/macos-SHA256SUMS.txt
+
+  windows:
+    name: Windows x64
+    needs: validate
+    environment: release-signing
+    runs-on: windows-2022
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check out source without credentials
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: "22.x"
+          cache: npm
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: "1.25.12"
+          cache: true
+      - name: Install dependencies and verify source
+        run: |
+          npm ci
+          npm run generate:attributions
+          npm run verify
+      - name: Require Authenticode credentials
+        shell: pwsh
+        env:
+          WIN_CERTIFICATE: ${{ secrets.WIN_CERTIFICATE }}
+          WIN_CERTIFICATE_PASSWORD: ${{ secrets.WIN_CERTIFICATE_PASSWORD }}
+        run: |
+          if (-not $env:WIN_CERTIFICATE -or -not $env:WIN_CERTIFICATE_PASSWORD) { throw "Windows signing secrets are required" }
+          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\relayprint.pfx", [Convert]::FromBase64String($env:WIN_CERTIFICATE))
+      - name: Sign Go agent
+        shell: pwsh
+        env:
+          WIN_CERTIFICATE_PASSWORD: ${{ secrets.WIN_CERTIFICATE_PASSWORD }}
+        run: |
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe was not found" }
+          & $signtool.FullName sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f "$env:RUNNER_TEMP\relayprint.pfx" /p "$env:WIN_CERTIFICATE_PASSWORD" "apps\desktop\resources\bin\relayprint-agent.exe"
+      - name: Build Authenticode-signed installer
+        env:
+          CSC_LINK: ${{ runner.temp }}\relayprint.pfx
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CERTIFICATE_PASSWORD }}
+        run: npm --workspace @relayprint/desktop run dist -- --win --x64
+      - name: Verify package contents and signatures
+        shell: pwsh
+        run: |
+          node scripts/verify-release.mjs apps/desktop/release/win-unpacked apps/desktop/release/RelayPrint-*-windows-x64.exe
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          Get-ChildItem "apps\desktop\release\win-unpacked" -Filter *.exe -Recurse | ForEach-Object { & $signtool.FullName verify /pa /all $_.FullName; if ($LASTEXITCODE -ne 0) { throw "Invalid signature: $($_.FullName)" } }
+          Get-ChildItem "apps\desktop\release" -Filter RelayPrint-*-windows-x64.exe | ForEach-Object { & $signtool.FullName verify /pa /all $_.FullName; if ($LASTEXITCODE -ne 0) { throw "Invalid installer signature" } }
+      - name: Seal Windows artifact digests
+        shell: pwsh
+        run: |
+          Push-Location "apps\desktop\release"
+          $installer = (Get-ChildItem -File "RelayPrint-*-windows-x64.exe").FullName
+          node "../../../scripts/verify-release.mjs" $installer --write-checksums
+          Move-Item "SHA256SUMS.txt" "windows-SHA256SUMS.txt"
+          Pop-Location
+      - name: Attest Windows artifact
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: apps/desktop/release/RelayPrint-*-windows-x64.exe
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: relayprint-windows-x64
+          if-no-files-found: error
+          path: |
+            apps/desktop/release/RelayPrint-*-windows-x64.exe
+            apps/desktop/release/windows-SHA256SUMS.txt
+
+  publish:
+    name: Publish GitHub pre-release
+    needs: [validate, macos, windows]
+    environment: release-publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check out source without credentials
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: "1.25.12"
+          cache: true
+      - name: Download signed artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: relayprint-*
+          path: release-assets
+          merge-multiple: true
+      - name: Verify build-job digests
+        working-directory: release-assets
+        run: |
+          sha256sum --check macos-SHA256SUMS.txt
+          sha256sum --check windows-SHA256SUMS.txt
+      - name: Generate release metadata without dependency installation
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          node scripts/generate-sbom.mjs "release-assets/RelayPrint-${VERSION}.spdx.json"
+          node scripts/verify-release.mjs release-assets/RelayPrint-*.dmg release-assets/RelayPrint-*.zip release-assets/RelayPrint-*-windows-x64.exe --write-checksums
+          mv SHA256SUMS.txt release-assets/SHA256SUMS.txt
+      - name: Attest release set
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: |
+            release-assets/RelayPrint-*.dmg
+            release-assets/RelayPrint-*.zip
+            release-assets/RelayPrint-*.exe
+            release-assets/RelayPrint-*.spdx.json
+            release-assets/SHA256SUMS.txt
+      - name: Create GitHub pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME" release-assets/RelayPrint-*.dmg
+          release-assets/RelayPrint-*.zip release-assets/RelayPrint-*.exe
+          release-assets/RelayPrint-*.spdx.json release-assets/SHA256SUMS.txt
+          --verify-tag --prerelease --generate-notes
+          --title "RelayPrint $GITHUB_REF_NAME"
+          --notes "Alpha release. Review CHANGELOG.md and docs/release-qualification.md before deployment; only trusted LAN use and the tested host/client paths are supported."

@@ -19,7 +19,14 @@ goArgs.push("./services/agent/...");
 const result = spawnSync("go", goArgs, {
   cwd: root,
   stdio: "inherit",
-  env: { ...process.env, GOTOOLCHAIN: "local", GOCACHE: goCache, GOMODCACHE: goModCache, CLANG_MODULE_CACHE_PATH: clangCache },
+  env: {
+    ...process.env,
+    GOTOOLCHAIN: "local",
+    GOCACHE: goCache,
+    GOMODCACHE: goModCache,
+    CLANG_MODULE_CACHE_PATH: clangCache,
+    RELAYPRINT_SECRET_BACKEND: "file",
+  },
 });
 
 if (result.error) throw result.error;

@@ -20,6 +20,7 @@ import (
 
 	"relayprint/services/agent/internal/identity"
 	"relayprint/services/agent/internal/model"
+	"relayprint/services/agent/internal/securetransport"
 )
 
 const (
@@ -357,7 +358,7 @@ func parseDiscoveryPacket(payload []byte) (discoveryPacket, error) {
 	if (packet.Type != "announce" && packet.Type != "response") || packet.ProtocolVersion != ProtocolVersion || packet.Port < 1 || packet.Port > 65535 {
 		return packet, errors.New("unsupported discovery packet")
 	}
-	if !validIdentity(packet.Device.ID, packet.Device.OwnerName, packet.Device.Hostname, packet.Device.Fingerprint) {
+	if !validIdentity(packet.Device.ID, packet.Device.OwnerName, packet.Device.Hostname, packet.Device.Fingerprint) || !identity.ValidPublicKey(packet.Device.PublicKey) || identity.Fingerprint(packet.Device.PublicKey) != packet.Device.Fingerprint {
 		return packet, errors.New("invalid discovery identity")
 	}
 	return packet, nil
@@ -366,7 +367,7 @@ func parseDiscoveryPacket(payload []byte) (discoveryPacket, error) {
 func deviceFromPacket(packet discoveryPacket, ip net.IP) model.Device {
 	return model.Device{
 		ID: packet.Device.ID, OwnerName: packet.Device.OwnerName, Hostname: packet.Device.Hostname,
-		IP: ip.String(), Address: "http://" + net.JoinHostPort(ip.String(), strconv.Itoa(packet.Port)), Fingerprint: packet.Device.Fingerprint,
+		IP: ip.String(), Address: "https://" + net.JoinHostPort(ip.String(), strconv.Itoa(packet.Port)), Fingerprint: packet.Device.Fingerprint, PublicKey: packet.Device.PublicKey,
 		Status: "online", Access: "discovered", PrinterIDs: []string{}, LastSeen: time.Now().UTC().Format(time.RFC3339),
 	}
 }
@@ -403,12 +404,26 @@ func (s *Service) fetchDevice(ctx context.Context, ip net.IP, port int, expected
 	if !isPrivateLANIP(ip) || port < 1 || port > 65535 {
 		return model.Device{}, &probeError{kind: "unsafe_endpoint", err: errors.New("unsafe discovery endpoint")}
 	}
-	address := "http://" + net.JoinHostPort(ip.String(), strconv.Itoa(port))
+	address := "https://" + net.JoinHostPort(ip.String(), strconv.Itoa(port))
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address+"/v1/public/info", nil)
 	if err != nil {
 		return model.Device{}, &probeError{kind: "request", err: err}
 	}
-	response, err := s.httpClient.Do(request)
+	client := s.httpClient
+	ownedClient := false
+	if client == nil {
+		expectedPublicKey, expectedFingerprint := "", ""
+		if expected != nil {
+			expectedPublicKey = expected.Device.PublicKey
+			expectedFingerprint = expected.Device.Fingerprint
+		}
+		client = securetransport.Client(expectedPublicKey, expectedFingerprint, 900*time.Millisecond)
+		ownedClient = true
+	}
+	if ownedClient {
+		defer client.CloseIdleConnections()
+	}
+	response, err := client.Do(request)
 	if err != nil {
 		return model.Device{}, &probeError{kind: classifyTransportFailure(err), err: err}
 	}
@@ -421,6 +436,11 @@ func (s *Service) fetchDevice(ctx context.Context, ip net.IP, port int, expected
 	if err := decoder.Decode(&info); err != nil || info.ProtocolVersion != ProtocolVersion || !validIdentity(info.Device.ID, info.Device.OwnerName, info.Device.Hostname, info.Device.Fingerprint) || !identity.ValidPublicKey(info.Device.PublicKey) || identity.Fingerprint(info.Device.PublicKey) != info.Device.Fingerprint {
 		return model.Device{}, &probeError{kind: "invalid_identity", err: errors.New("identity probe returned an invalid RelayPrint identity")}
 	}
+	if s.httpClient == nil {
+		if err := securetransport.ValidateResponseIdentity(response, info.Device.PublicKey, info.Device.Fingerprint); err != nil {
+			return model.Device{}, &probeError{kind: "identity_mismatch", err: err}
+		}
+	}
 	if expected != nil && (info.Device.ID != expected.Device.ID || info.Device.Fingerprint != expected.Device.Fingerprint) {
 		return model.Device{}, &probeError{kind: "identity_mismatch", err: errors.New("discovery identity did not match the probed endpoint")}
 	}
@@ -432,16 +452,7 @@ func (s *Service) fetchDevice(ctx context.Context, ip net.IP, port int, expected
 }
 
 func discoveryHTTPClient() *http.Client {
-	dialer := &net.Dialer{Timeout: 600 * time.Millisecond}
-	return &http.Client{
-		Timeout: 900 * time.Millisecond,
-		Transport: &http.Transport{
-			Proxy:             nil,
-			DialContext:       dialer.DialContext,
-			DisableKeepAlives: true,
-		},
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
-	}
+	return securetransport.Client("", "", 900*time.Millisecond)
 }
 
 func validIdentity(id, owner, hostname, fingerprint string) bool {

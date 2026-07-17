@@ -50,6 +50,19 @@ func TestHTTPServerHasFiniteResourceLimits(t *testing.T) {
 	}
 }
 
+func TestValidateLoopbackPort(t *testing.T) {
+	for _, port := range []int{0, 53845, 65535} {
+		if err := validateLoopbackPort(port); err != nil {
+			t.Fatalf("valid port %d was rejected: %v", port, err)
+		}
+	}
+	for _, port := range []int{-1, 65536} {
+		if err := validateLoopbackPort(port); err == nil {
+			t.Fatalf("invalid port %d was accepted", port)
+		}
+	}
+}
+
 func TestListenLANDoesNotFallBackFromRequestedPort(t *testing.T) {
 	expectedErr := errors.New("address already in use")
 	calls := 0

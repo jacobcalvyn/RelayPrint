@@ -19,7 +19,7 @@ Use a unique directory for each instance. Do not point development builds at an 
 1. Create a GitHub fork, then clone your fork locally.
 2. Run `npm ci` and `npm run verify` before changing code.
 3. Keep runtime data, logs, spool files, built agents, installers, and signing keys outside version control.
-4. Use test printers and trusted private networks while the protocol remains unencrypted.
+4. Use test printers and trusted private networks; TLS protects paired traffic, but the initial short-code pairing ceremony is not a PAKE.
 5. Make it clear when distributed builds are unofficial and are not signed or supported by the upstream project.
 
 The Apache License 2.0 permits modification and redistribution under its terms. It does not grant trademark rights. Forks may describe their origin accurately, but should not imply that unofficial binaries are upstream releases.

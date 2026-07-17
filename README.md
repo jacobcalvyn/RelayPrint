@@ -3,7 +3,7 @@
 RelayPrint is a Windows and macOS desktop application for sharing one or more locally installed printers across a LAN with explicit pairing and per-printer authorization. Every installation can act as a host, a client, or both.
 
 > [!WARNING]
-> RelayPrint is alpha software. The source is publicly available for collaboration, but the current LAN transport is not suitable for hostile or untrusted networks. Do not treat locally built installers as production releases.
+> RelayPrint is alpha software. LAN traffic is encrypted and paired peers are pinned, but initial pairing still assumes a trusted private network. Do not treat locally built or unsigned installers as production releases.
 
 ## Current milestone
 
@@ -16,17 +16,20 @@ The repository contains the first runnable vertical slice:
 - Multi-path LAN discovery using DNS-SD/mDNS, UDP multicast announcements, and a bounded private-subnet fallback scan.
 - Runtime LAN readiness checks, macOS local-network declarations and recovery, Windows local-subnet firewall rules, and manual private-IP discovery fallback.
 - Six-digit pairing with one-time PIN rotation and per-device, per-printer capability tokens.
+- TLS 1.3 transport with per-installation Ed25519 certificates, public-key pinning, and protocol-upgrade re-pairing.
+- Keychain-backed secret protection on macOS and DPAPI-backed protection on Windows.
 - IPP Everywhere data plane with bounded private spooling and reliable Create-Job/Send-Document support.
+- Stable loopback IPP queues that keep host capabilities out of operating-system printer URLs.
 - Native driverless queue installation and removal on macOS/CUPS and Windows; default-printer policy remains owned by the operating system.
 - Host-authoritative queue visibility, per-device privacy, native spooler tracking, device blocking, and cancellation flows.
 - Windows PDF rendering through an authenticated loopback Electron bridge, with Winspool status/cancellation and targeted remote-job routing.
 
-The macOS-to-Windows discovery, pairing, queue installation, physical print, and native cancellation path has been observed on real machines. Repeated Windows cold starts and the remaining host/client combinations still require real-machine validation before a public release. TLS certificate pinning, OS credential-vault storage, signed installers, and updater infrastructure remain release blockers documented in [`docs/security-model.md`](docs/security-model.md).
+The earlier macOS-to-Windows path was observed on real machines before the protocol-3 security migration. Every host/client combination must now be requalified with signed artifacts using [`docs/release-qualification.md`](docs/release-qualification.md). Public installer signing also requires maintainer-owned Apple and Windows signing credentials; no GitHub release is created from an untagged build.
 
 ## Requirements
 
 - Node.js 22.12 or newer.
-- Go 1.25 or newer.
+- Go 1.25.12 or newer.
 - macOS or Windows for desktop runtime testing.
 
 ## Development
@@ -59,13 +62,13 @@ Pairing codes rotate after a successful pairing. **Block** revokes printer capab
 
 A discovered computer is only a connection candidate; it is not an incoming approval request and does not appear under **Printer access**. Printer access can move from discovered to allowed only through a successful pairing-code exchange. The access screen can block or restore computers that have already completed pairing, but it cannot approve an unpaired discovery record. Discovery-only entries disappear after three minutes without fresh evidence and are pruned after 24 hours; **Remove** clears one immediately without affecting any paired relationship.
 
-Automatic discovery starts with DNS-SD/mDNS and administratively scoped UDP multicast on `239.255.77.78:53844`. A bounded scan of the default-route private IPv4 `/24` probes the default RelayPrint TCP port `53843` when multicast is suppressed. Secondary adapters continue to participate in mDNS and UDP discovery, while manual IP probing remains available for uncommon multi-homed layouts. Each UDP or scan result is verified against the peer's public identity endpoint before it is displayed; discovery still grants no printer access.
+Automatic discovery starts with DNS-SD/mDNS and administratively scoped UDP multicast on `239.255.77.78:53844`. A bounded scan of the default-route private IPv4 `/24` probes the default RelayPrint TLS port `53843` when multicast is suppressed. Secondary adapters continue to participate in mDNS and UDP discovery, while manual IP probing remains available for uncommon multi-homed layouts. Each UDP or scan result is verified against the peer's TLS certificate and public identity endpoint before it is displayed; discovery still grants no printer access.
 
 If automatic discovery is unavailable, open **Computers → Add computer by IP** and enter the host's private or IPv4 link-local address. Production hosts use LAN port `53843`; RelayPrint does not silently move to a random port. If that port is unavailable, the app remains usable as a client but pauses hosting until the conflict is resolved and RelayPrint is restarted. Manual probing accepts only literal LAN IP addresses, never public URLs or hostnames, and pairing is still required.
 
 The network-readiness row distinguishes hosting from outbound client discovery. Self-discovery never proves LAN permission, inbound traffic proves only hosting, and outbound peer evidence expires after three minutes. **Scan now** immediately repeats the UDP announcement and bounded subnet scan. On macOS, RelayPrint declares `_relayprint._tcp`, triggers Local Network access from the application process, and sends multicast from an explicit LAN source address before opening the privacy surface for user review. macOS permission cannot be granted or bypassed programmatically; the user must enable RelayPrint under **Privacy & Security → Local Network** when the runtime probe reports `EHOSTUNREACH`. If a development rebuild leaves a stale decision, **Reset access** resets only RelayPrint's Local Network decision, restarts the app, and causes macOS to prompt again. On Windows, the per-machine installer creates and verifies inbound TCP and UDP application rules for every network profile, while still limiting access to the RelayPrint agent executable and `LocalSubnet`. Runtime diagnosis also verifies that the current agent process owns the expected LAN TCP listener. A Windows `Public` category therefore no longer requires changing the Wi-Fi profile to `Private`; pairing remains mandatory before printer metadata or print access is granted. Installer firewall diagnostics are stored in `%ProgramData%\RelayPrint\logs\installer.log`.
 
-RelayPrint never changes the Windows or macOS default printer. Use **OS printer settings** for default-printer policy. Removing a remote queue from RelayPrint does not remove the pairing relationship.
+RelayPrint never changes the Windows or macOS default printer. Use **OS printer settings** for default-printer policy. Remote queues point to the local IPP bridge on `127.0.0.1:53845`; the agent forwards them to the paired host through pinned TLS. Removing a remote queue from RelayPrint does not remove the pairing relationship.
 
 Closing the RelayPrint window does not stop printer sharing. On Windows, the close button hides the window in the notification-area tray; its menu shows whether the agent is ready and how many printers are shared. On macOS, closing the window leaves RelayPrint active in the Dock and reopening the app restores the window. Use the explicit operating-system **Quit RelayPrint** action to stop the background agent.
 
@@ -92,12 +95,12 @@ npm run build:agent:windows
 npm --workspace @relayprint/desktop run dist -- --win --x64
 ```
 
-Artifacts are written to `apps/desktop/release/`. Local macOS builds use ad-hoc signing; public distribution still requires Developer ID signing and notarization. Windows builds from macOS are compile/package checks and still require runtime validation plus Authenticode signing on Windows CI.
+Artifacts are written to `apps/desktop/release/`. Local builds may be unsigned or ad-hoc and are for development only. Tagged GitHub builds require Developer ID signing, notarization and stapling on macOS plus Authenticode signing on Windows. The tag-only workflow accepts exact prerelease SemVer tags from protected `main`, keeps signing credentials in reviewed GitHub environments, verifies platform-job digests before publication, and emits SHA-256 checksums, an SPDX SBOM, and GitHub artifact attestations. It deliberately excludes updater blockmaps. See [`docs/release-qualification.md`](docs/release-qualification.md) before configuring release secrets or tags.
 
 ## Contributing and security
 
-Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before submitting a change. Fork-specific setup and isolation guidance lives in [`FORKING.md`](FORKING.md). Report suspected vulnerabilities privately using the process in [`SECURITY.md`](SECURITY.md), not through a public issue.
+Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before submitting a change. Fork-specific setup and isolation guidance lives in [`FORKING.md`](FORKING.md). Support and privacy expectations are documented in [`SUPPORT.md`](SUPPORT.md) and [`PRIVACY.md`](PRIVACY.md). Report suspected vulnerabilities privately using the process in [`SECURITY.md`](SECURITY.md), not through a public issue.
 
 ## License
 
-RelayPrint is licensed under the [Apache License 2.0](LICENSE). Third-party dependencies remain under their respective licenses.
+RelayPrint is licensed under the [Apache License 2.0](LICENSE). Third-party dependencies remain under their respective licenses and are recorded in [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt).

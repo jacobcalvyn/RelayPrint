@@ -21,7 +21,7 @@ const (
 	ServiceType            = "_relayprint._tcp"
 	DefaultLANPort         = 53843
 	DiscoveryPort          = 53844
-	ProtocolVersion        = 2
+	ProtocolVersion        = 3
 	verificationTTL        = 45 * time.Second
 	verificationLimit      = 24
 	verificationCacheLimit = 1024
@@ -66,7 +66,6 @@ func Start(parent context.Context, self model.SelfDevice, port int, onDevice fun
 		methods:     map[string]bool{},
 		recent:      map[string]time.Time{},
 		verifySlots: make(chan struct{}, verificationLimit),
-		httpClient:  discoveryHTTPClient(),
 	}
 
 	interfaces, interfaceErr := listLANInterfaces()
@@ -116,6 +115,7 @@ func (s *Service) startMDNS() error {
 			"owner=" + s.self.OwnerName,
 			"host=" + s.self.Hostname,
 			"fp=" + s.self.Fingerprint,
+			"pk=" + s.self.PublicKey,
 			"v=" + strconv.Itoa(ProtocolVersion),
 		}
 		server, err := zeroconf.Register(s.self.OwnerName+" — "+s.self.Hostname, ServiceType, "local.", s.lanPort, txt, nil)
@@ -205,7 +205,13 @@ func (s *Service) browseMDNS() {
 				}
 				device := entryToDevice(entry)
 				if ip := net.ParseIP(device.IP); device.ID != "" && ip != nil {
-					s.scheduleVerification(ip, entry.Port, nil, "mdns")
+					expected := discoveryPacket{Type: "announce", ProtocolVersion: ProtocolVersion, Port: entry.Port}
+					expected.Device.ID = device.ID
+					expected.Device.OwnerName = device.OwnerName
+					expected.Device.Hostname = device.Hostname
+					expected.Device.Fingerprint = device.Fingerprint
+					expected.Device.PublicKey = device.PublicKey
+					s.scheduleVerification(ip, entry.Port, &expected, "mdns")
 				}
 			}
 		}
@@ -320,7 +326,7 @@ func entryToDevice(entry *zeroconf.ServiceEntry) model.Device {
 	}
 	address := ""
 	if parsed := net.ParseIP(ip); parsed != nil {
-		address = "http://" + net.JoinHostPort(ip, strconv.Itoa(entry.Port))
+		address = "https://" + net.JoinHostPort(ip, strconv.Itoa(entry.Port))
 	}
 	return model.Device{
 		ID:          txt["id"],
@@ -329,6 +335,7 @@ func entryToDevice(entry *zeroconf.ServiceEntry) model.Device {
 		IP:          ip,
 		Address:     address,
 		Fingerprint: txt["fp"],
+		PublicKey:   txt["pk"],
 		Status:      "online",
 		Access:      "discovered",
 		PrinterIDs:  []string{},

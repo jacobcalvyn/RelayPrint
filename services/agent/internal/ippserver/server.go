@@ -98,7 +98,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		log.Printf("event=ipp_request operation=%v printer_id=%s device_id=%s", operation, printerID, deviceID)
 	}
 
-	printerURI := "ipp://" + r.Host + r.URL.Path
+	printerScheme := "ipp"
+	if r.TLS != nil {
+		printerScheme = "ipps"
+	}
+	printerURI := printerScheme + "://" + r.Host + r.URL.Path
 	var response *goipp.Message
 	switch operation {
 	case goipp.OpGetPrinterAttributes, goipp.OpGetPrinterSupportedValues:
@@ -194,13 +198,20 @@ func (s *Server) getPrinterAttributes(request *goipp.Message, printer model.Prin
 
 	displayName := compactPrinterText(printer.DisplayName, 63)
 	location := compactPrinterText(strings.Trim(strings.TrimSpace(s.self.OwnerName)+" · "+strings.TrimSpace(s.self.Hostname), " ·"), 63)
+	uriSecurity := "none"
+	webScheme := "http://"
+	if strings.HasPrefix(printerURI, "ipps://") {
+		uriSecurity = "tls"
+		webScheme = "https://"
+	}
+	webURI := webScheme + strings.TrimPrefix(strings.TrimPrefix(printerURI, "ipp://"), "ipps://")
 	attrs := []goipp.Attribute{
 		goipp.MakeAttr("printer-uri-supported", goipp.TagURI, goipp.String(printerURI)),
 		goipp.MakeAttr("uri-authentication-supported", goipp.TagKeyword, goipp.String("none")),
-		goipp.MakeAttr("uri-security-supported", goipp.TagKeyword, goipp.String("none")),
+		goipp.MakeAttr("uri-security-supported", goipp.TagKeyword, goipp.String(uriSecurity)),
 		goipp.MakeAttr("printer-name", goipp.TagName, goipp.String(displayName)),
 		goipp.MakeAttr("printer-info", goipp.TagText, goipp.String(displayName)),
-		goipp.MakeAttr("printer-more-info", goipp.TagURI, goipp.String(strings.Replace(printerURI, "ipp://", "http://", 1))),
+		goipp.MakeAttr("printer-more-info", goipp.TagURI, goipp.String(webURI)),
 		goipp.MakeAttr("printer-location", goipp.TagText, goipp.String(location)),
 		goipp.MakeAttr("printer-make-and-model", goipp.TagText, goipp.String(displayName)),
 		goipp.MakeAttr("printer-state", goipp.TagEnum, goipp.Integer(state)),
@@ -275,12 +286,12 @@ func (s *Server) getPrinterAttributes(request *goipp.Message, printer model.Prin
 		goipp.MakeAttr("printer-device-id", goipp.TagText, goipp.String(printerDeviceID(printer.DisplayName))),
 		goipp.MakeAttr("printer-geo-location", goipp.TagUnknown, goipp.Void{}),
 		goipp.MakeAttr("printer-get-attributes-supported", goipp.TagKeyword, goipp.String("document-format")),
-		goipp.MakeAttr("printer-icons", goipp.TagURI, goipp.String(strings.Replace(printerURI, "ipp://", "http://", 1)+"/icon.png")),
+		goipp.MakeAttr("printer-icons", goipp.TagURI, goipp.String(webURI+"/icon.png")),
 		goipp.MakeAttr("printer-organization", goipp.TagText, goipp.String("RelayPrint")),
 		goipp.MakeAttr("printer-organizational-unit", goipp.TagText, goipp.String(s.self.OwnerName)),
 		goipp.MakeAttr("printer-supply", goipp.TagString, goipp.Binary("index=1;class=supplyThatIsConsumed;type=ink;unit=percent;maxcapacity=100;level=-2;colorantname=unknown;")),
 		goipp.MakeAttr("printer-supply-description", goipp.TagText, goipp.String("Supply level unavailable")),
-		goipp.MakeAttr("printer-supply-info-uri", goipp.TagURI, goipp.String(strings.Replace(printerURI, "ipp://", "http://", 1))),
+		goipp.MakeAttr("printer-supply-info-uri", goipp.TagURI, goipp.String(webURI)),
 		goipp.MakeAttr("printer-uuid", goipp.TagURI, goipp.String(printerUUID(printer.ID))),
 		goipp.MakeAttr("which-jobs-supported", goipp.TagKeyword, goipp.String("completed"), goipp.String("not-completed"), goipp.String("aborted"), goipp.String("canceled"), goipp.String("pending"), goipp.String("pending-held"), goipp.String("processing"), goipp.String("processing-stopped")),
 	}

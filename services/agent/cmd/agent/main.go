@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -31,6 +33,7 @@ import (
 func main() {
 	localPort := flag.Int("local-port", 0, "loopback control port; zero selects an available port")
 	lanPort := flag.Int("lan-port", discovery.DefaultLANPort, "LAN service port; zero selects an available development port")
+	ippProxyPort := flag.Int("ipp-proxy-port", api.DefaultIPPProxyPort, "loopback IPP bridge port; zero selects an available development port")
 	dataDir := flag.String("data-dir", defaultDataDir(), "agent data directory")
 	logDir := flag.String("log-dir", "", "diagnostic log directory; defaults to <data-dir>/logs")
 	localNetworkDeclared := flag.Bool("local-network-permission-declared", false, "the desktop bundle declares local network access")
@@ -39,6 +42,7 @@ func main() {
 	networkScopeFlag := flag.String("network-scope", "auto", "network exposure: auto, lan, or loopback")
 	flag.Parse()
 	fatalIf(validateLANPort(*lanPort))
+	fatalIf(validateLoopbackPort(*ippProxyPort))
 	networkScope, err := resolveNetworkScope(*networkScopeFlag, *demo, *devToken)
 	fatalIf(err)
 
@@ -68,6 +72,8 @@ func main() {
 		ownerName = current.Name
 	}
 	self, err := dataStore.EnsureSelf(ownerName, hostname)
+	fatalIf(err)
+	lanCertificate, err := dataStore.TLSCertificate(self)
 	fatalIf(err)
 	pruned, err := dataStore.PruneStaleDiscovered(time.Now().UTC())
 	fatalIf(err)
@@ -134,23 +140,33 @@ func main() {
 	} else {
 		network = networkdiag.NewLoopback(discovery.ServiceType)
 	}
-	server, err := api.New(dataStore, system, self, refresh, filepath.Join(*dataDir, "spool"), *devToken != "", network)
+	ippProxyListener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *ippProxyPort))
+	fatalIf(err)
+	actualIPPProxyPort := ippProxyListener.Addr().(*net.TCPAddr).Port
+	server, err := api.New(dataStore, system, self, refresh, filepath.Join(*dataDir, "spool"), *devToken != "", network, actualIPPProxyPort)
 	fatalIf(err)
 	localHTTP := newHTTPServer(server.LocalHandler(token))
 	go serve(localHTTP, localListener)
+	ippProxyHTTP := newHTTPServer(server.LocalIPPHandler())
+	go serve(ippProxyHTTP, ippProxyListener)
 	var lanHTTP *http.Server
 	actualLANPort := 0
 	if lanListener != nil {
 		lanHTTP = newHTTPServer(server.PublicHandler())
-		go serve(lanHTTP, lanListener)
+		lanTLSListener := tls.NewListener(lanListener, &tls.Config{
+			Certificates: []tls.Certificate{lanCertificate},
+			MinVersion:   tls.VersionTLS13,
+			NextProtos:   []string{"h2", "http/1.1"},
+		})
+		go serve(lanHTTP, lanTLSListener)
 		actualLANPort = lanListener.Addr().(*net.TCPAddr).Port
-		log.Printf("event=lan_listener_bound network=%s requested_port=%d actual_address=%s", lanListener.Addr().Network(), *lanPort, lanListener.Addr().String())
+		log.Printf("event=lan_listener_bound network=%s transport=tls requested_port=%d actual_address=%s", lanListener.Addr().Network(), *lanPort, lanListener.Addr().String())
 	} else if networkScope == scopeLoopback {
 		log.Printf("event=lan_listener_disabled reason=loopback_scope")
 	} else {
 		log.Printf("event=lan_listener_disabled reason=bind_failed mode=client_only")
 	}
-	log.Printf("event=agent_listening local_port=%d lan_port=%d device_id=%s", localListener.Addr().(*net.TCPAddr).Port, actualLANPort, self.ID)
+	log.Printf("event=agent_listening local_port=%d lan_port=%d ipp_proxy_port=%d device_id=%s", localListener.Addr().(*net.TCPAddr).Port, actualLANPort, actualIPPProxyPort, self.ID)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -176,12 +192,13 @@ func main() {
 	}
 
 	ready := map[string]any{
-		"type":     "ready",
-		"localUrl": "http://" + localListener.Addr().String(),
-		"lanPort":  actualLANPort,
-		"token":    token,
-		"deviceId": self.ID,
-		"pid":      os.Getpid(),
+		"type":         "ready",
+		"localUrl":     "http://" + localListener.Addr().String(),
+		"lanPort":      actualLANPort,
+		"ippProxyPort": actualIPPProxyPort,
+		"token":        token,
+		"deviceId":     self.ID,
+		"pid":          os.Getpid(),
 	}
 	encoded, _ := json.Marshal(ready)
 	fmt.Println(string(encoded))
@@ -194,6 +211,7 @@ func main() {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 	_ = localHTTP.Shutdown(shutdownCtx)
+	_ = ippProxyHTTP.Shutdown(shutdownCtx)
 	if lanHTTP != nil {
 		_ = lanHTTP.Shutdown(shutdownCtx)
 	}
@@ -208,6 +226,13 @@ func newHTTPServer(handler http.Handler) *http.Server {
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    64 * 1024,
 	}
+}
+
+func validateLoopbackPort(port int) error {
+	if port < 0 || port > 65535 {
+		return errors.New("IPP proxy port must be between 0 and 65535")
+	}
+	return nil
 }
 
 type networkScope string

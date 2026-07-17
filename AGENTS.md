@@ -10,7 +10,7 @@
 
 ## Build, Test, and Development Commands
 
-- `npm ci` installs the exact JavaScript dependency set. Use Node.js 22.12+ and Go 1.25+.
+- `npm ci` installs the exact JavaScript dependency set. Use Node.js 22.12+ and Go 1.25.12+.
 - `npm run dev` builds the Go agent and starts Vite, TypeScript watch mode, and Electron.
 - `npm run dev:web` starts only the renderer for visual development.
 - `npm run typecheck` validates all TypeScript surfaces.
@@ -28,8 +28,8 @@ Use Vitest for desktop behavior and Go's `testing` package for the agent. Name t
 
 ## Commit & Pull Request Guidelines
 
-This source tree has no Git history yet. Use short, imperative commit subjects with an optional scope, for example `fix(discovery): refresh shared printers`. Keep pull requests focused, link relevant issues, explain user-visible behavior and remaining limitations, and include screenshots for UI changes. Confirm `npm run verify` passes and never attach unsanitized logs.
+Use short, imperative commit subjects with an optional scope, for example `fix(discovery): refresh shared printers`. Keep pull requests focused, link relevant issues, explain user-visible behavior and remaining limitations, and include screenshots for UI changes. Confirm `npm run verify` passes and never attach unsanitized logs.
 
 ## Security & Configuration Tips
 
-Development builds use `RelayPrint Development` data by default; use `RELAYPRINT_USER_DATA_DIR` for additional isolated instances. Never commit tokens, pairing codes, databases, logs, spool files, signing keys, or installers. Follow `SECURITY.md` for private vulnerability reporting, and treat the current unencrypted LAN transport as trusted-network-only.
+Development builds use `RelayPrint Development` data by default; use `RELAYPRINT_USER_DATA_DIR` for additional isolated instances. Never commit tokens, pairing codes, databases, logs, spool files, signing keys, or installers. Follow `SECURITY.md` for private vulnerability reporting. TLS protects paired traffic, but initial short-code pairing still requires a trusted private LAN.

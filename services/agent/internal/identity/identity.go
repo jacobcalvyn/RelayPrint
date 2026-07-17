@@ -4,10 +4,16 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net"
+	"strings"
+	"time"
 )
 
 func Sign(privateKey string, message []byte) (string, error) {
@@ -46,6 +52,62 @@ func GenerateKeyPair() (string, string, error) {
 		return "", "", err
 	}
 	return base64.RawStdEncoding.EncodeToString(publicKey), base64.RawStdEncoding.EncodeToString(privateKey), nil
+}
+
+// Certificate creates the installation's self-signed TLS certificate from the
+// same Ed25519 identity used for pairing. Peers pin this public key instead of
+// relying on a public certificate authority.
+func Certificate(privateKey, deviceID, hostname string) ([]byte, []byte, error) {
+	decoded, err := base64.RawStdEncoding.DecodeString(privateKey)
+	if err != nil || len(decoded) != ed25519.PrivateKeySize {
+		return nil, nil, fmt.Errorf("invalid identity private key")
+	}
+	key := ed25519.PrivateKey(decoded)
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serial, err := rand.Int(rand.Reader, serialLimit)
+	if err != nil {
+		return nil, nil, err
+	}
+	now := time.Now().UTC()
+	template := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkixName("RelayPrint " + deviceID),
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              now.AddDate(5, 0, 0),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              uniqueNames(hostname, strings.TrimSuffix(hostname, ".local")),
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+	if err != nil {
+		return nil, nil, err
+	}
+	privateDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return nil, nil, err
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privateDER})
+	return certPEM, keyPEM, nil
+}
+
+func pkixName(commonName string) pkix.Name {
+	return pkix.Name{CommonName: commonName, Organization: []string{"RelayPrint"}}
+}
+
+func uniqueNames(values ...string) []string {
+	seen := map[string]bool{}
+	result := []string{}
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value != "" && !seen[value] {
+			seen[value] = true
+			result = append(result, value)
+		}
+	}
+	return result
 }
 
 func Fingerprint(publicKey string) string {

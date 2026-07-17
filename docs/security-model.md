@@ -20,9 +20,13 @@
 
 ## Network boundary
 
-The current development milestone uses unencrypted LAN HTTP with high-entropy capability tokens embedded in printer-specific IPP URIs. This is functional on a trusted LAN but is not acceptable for a public release because a hostile LAN participant can observe traffic. Production must use TLS with certificate pinning established during pairing. Shared secrets and private keys must also move to Keychain on macOS and Credential Manager/DPAPI on Windows.
+LAN API and print traffic use TLS 1.3 with a unique self-signed certificate derived from each installation's Ed25519 identity. Discovery remains plaintext and carries only public identity metadata and the service port. UDP and mDNS candidates are verified over TLS before display. After pairing, clients pin the peer's Ed25519 public key and reject a changed certificate key instead of accepting it silently.
 
-Pairing uses a six-digit human-verifiable code that rotates immediately after success. A successful pairing creates separate capability tokens for every shared printer. Blocking a device revokes those grants.
+Operating-system queues connect only to the stable loopback IPP proxy at `127.0.0.1:53845`. The proxy retrieves an encrypted capability from local storage and forwards IPP to the host through the pinned TLS client. It decodes bounded IPP responses and rewrites capability-bearing host URI attributes back to the stable loopback URI before returning them. Capability tokens therefore do not appear in operating-system queue URLs or proxied IPP responses. The Ed25519 private key, catalog tokens, printer capabilities, and remote printer capabilities are encrypted in SQLite with an AES-GCM master key stored through macOS Security.framework Keychain APIs or protected with Windows DPAPI.
+
+Protocol-2 pairings are intentionally revoked when the database migrates to protocol 3. Installed queue names are retained, but users must pair again before those queues can be rebound to the loopback proxy.
+
+Pairing uses a six-digit human-verifiable code that rotates immediately after success. A successful pairing creates separate capability tokens for every shared printer. Blocking a device revokes those grants. The code is not a password-authenticated key exchange, so an active relay during initial pairing remains a residual risk on hostile LANs.
 
 Discovery and authorization are separate persisted states. A verified discovery record cannot be promoted through the device-access endpoint; only the pairing endpoint can complete the discovered-to-allowed transition after validating the current code. Access controls can block or restore only previously paired devices.
 
@@ -30,7 +34,7 @@ Blocking retains the device identity but revokes its local printer grants. Forge
 
 Discovery advertisements contain device identity and the active RelayPrint port, not printer metadata, pairing codes, capability tokens, print jobs, or document data. Printer metadata is exposed only after pairing and is filtered by per-printer grants.
 
-The Windows firewall rules apply on Domain, Private, and Public categories because Windows frequently classifies an otherwise valid local Wi-Fi network as Public. The rules remain inbound-only, executable-specific, and restricted to `LocalSubnet`; they do not expose RelayPrint to the internet. A hostile peer on the same public LAN can still observe the current unencrypted development protocol, which is why TLS pinning remains a release blocker.
+The Windows firewall rules apply on Domain, Private, and Public categories because Windows frequently classifies an otherwise valid local Wi-Fi network as Public. The rules remain inbound-only, executable-specific, and restricted to `LocalSubnet`; they do not expose RelayPrint to the internet. TLS protects content from passive observation, but discovery traffic and the initial short-code pairing ceremony still assume a trusted local network.
 
 macOS Local Network access is a per-application TCC decision. RelayPrint can open System Settings or reset its own stored decision so the operating system prompts again, but it cannot approve that prompt or inherit another application's permission. Public macOS builds must use a stable Developer ID signature; local ad-hoc rebuilds can receive a different code identity and may need the in-app reset flow during testing.
 

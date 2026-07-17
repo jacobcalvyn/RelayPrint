@@ -8,24 +8,24 @@ Status: source published at [github.com/jacobcalvyn/RelayPrint](https://github.c
 - Development builds use `RelayPrint Development` or `RELAYPRINT_USER_DATA_DIR`, protecting installed RelayPrint state from source builds and forks.
 - GitHub CI, CodeQL, Dependabot, issue forms, and the pull request template are present. Third-party actions are pinned to immutable commit SHAs and workflow permissions are minimal.
 - `.gitignore`, `.gitattributes`, `.editorconfig`, and `npm run check:public` exclude or detect common runtime data, credentials, signing files, logs, generated binaries, and local tooling artifacts.
-- The documented contributor baseline matches the dependency baseline: Node.js 22.12 or newer and Go 1.25 or newer.
+- The documented contributor baseline matches the dependency baseline: Node.js 22.12 or newer and Go 1.25.12 or newer.
 
 ## Verification evidence
 
-Local verification performed on 2026-07-16:
+Local verification performed on 2026-07-17:
 
-- `npm run verify`: passed with Node.js 22.22.2 and Go 1.25.12.
+- `npm run verify`: passed with Node.js 24.14.0 and Go 1.25.12.
 - Go test packages: passed.
-- UI tests: 14 files and 49 tests passed.
+- UI tests: 15 files and 55 tests passed.
 - Electron renderer, main process, and Go agent build: passed.
 - `npm audit`: 0 vulnerabilities across 491 dependencies.
 - `govulncheck`: 0 vulnerabilities in RelayPrint code and 0 in imported packages.
-- `actionlint`: both GitHub Actions workflows passed validation.
+- `actionlint`: all GitHub Actions workflows passed validation.
 - `license-checker --excludePrivatePackages`: no unknown or unlicensed third-party packages. The two private RelayPrint workspaces declare Apache-2.0 in their package manifests.
 
 `govulncheck` reports one module-only advisory for the unmaintained `golang.org/x/crypto/openpgp` package. RelayPrint does not import that package, no vulnerable symbol is reachable, and the advisory has no fixed module version. Continue monitoring it through Dependabot and future dependency upgrades.
 
-Dependency licenses are permissive or attribution-based, including MIT, ISC, BSD, Apache-2.0, BlueOak, Python-2.0, CC-BY-4.0, 0BSD, and WTFPL variants. Before distributing public installers, generate and ship a complete third-party attribution bundle rather than relying only on this source-level audit.
+Dependency licenses are permissive or attribution-based, including MIT, ISC, BSD, Apache-2.0, BlueOak, Python-2.0, CC-BY-4.0, 0BSD, and WTFPL variants. `THIRD_PARTY_NOTICES.txt` is generated from the installed locked npm tree and the compiled Go dependency graph, then packaged with each installer.
 
 ## Repository status
 
@@ -37,16 +37,17 @@ Dependency licenses are permissive or attribution-based, including MIT, ISC, BSD
 
 No public installer, release, or release tag has been created.
 
-## Public binary release blockers
+## Public binary release gates
 
-The source tree can be reviewed for publication before the application is safe for broad binary distribution. The following remain blockers for official installers:
+The protocol and release automation foundations are present. The following still require maintainer credentials or physical release-candidate evidence before official installers are published:
 
-- TLS with certificate pinning established during pairing.
-- Keychain and Windows credential-vault storage for long-lived secrets.
-- Developer ID signing and notarization on macOS.
-- Authenticode signing on Windows.
-- Secure updater and release provenance.
+- A successful tag-only Developer ID signing, notarization, and stapling run on macOS.
+- A successful tag-only Authenticode signing and timestamping run on Windows.
+- Protected `v*` tag creation plus reviewed `release-signing` and `release-publish` environments, with signing material stored only as environment secrets.
+- SHA-256, SPDX SBOM, and GitHub provenance artifacts produced for that exact tag.
 - Complete real-machine host/client validation across supported Windows and macOS combinations.
-- Generated third-party license and attribution material bundled with installers.
+- Release notes that disclose incomplete qualification rows and the trusted-LAN pairing boundary.
+
+Manual updates through GitHub Releases are the alpha policy. A secure signature-verifying auto-updater is not enabled, and `.blockmap` files are intentionally not published.
 
 See [`security-model.md`](security-model.md) for protocol details and [`../README.md`](../README.md) for the current runtime milestone.

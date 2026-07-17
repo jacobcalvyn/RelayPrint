@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OpenPrinting/goipp"
+
 	"relayprint/services/agent/internal/identity"
 	"relayprint/services/agent/internal/model"
 	"relayprint/services/agent/internal/platform"
@@ -47,28 +49,28 @@ func TestSanitizeLogPathRedactsPrinterGrant(t *testing.T) {
 
 func TestNormalizeManualAddressAllowsOnlyLANLiteralIPs(t *testing.T) {
 	address, ip, err := normalizeManualAddress("192.168.1.44")
-	if err != nil || address != "http://192.168.1.44:53843" || ip != "192.168.1.44" {
+	if err != nil || address != "https://192.168.1.44:53843" || ip != "192.168.1.44" {
 		t.Fatalf("private address was not normalized: address=%q ip=%q err=%v", address, ip, err)
 	}
 	address, ip, err = normalizeManualAddress("169.254.42.10")
-	if err != nil || address != "http://169.254.42.10:53843" || ip != "169.254.42.10" {
+	if err != nil || address != "https://169.254.42.10:53843" || ip != "169.254.42.10" {
 		t.Fatalf("IPv4 link-local address was not normalized: address=%q ip=%q err=%v", address, ip, err)
 	}
-	for _, input := range []string{"8.8.8.8:53843", "127.0.0.1:53843", "169.254.169.254:53843", "192.168.1.44:80", "https://192.168.1.44", "192.168.1.44:53843/path", "relayprint.local:53843"} {
+	for _, input := range []string{"8.8.8.8:53843", "127.0.0.1:53843", "169.254.169.254:53843", "192.168.1.44:80", "http://192.168.1.44", "192.168.1.44:53843/path", "relayprint.local:53843"} {
 		if _, _, err := normalizeManualAddress(input); err == nil {
 			t.Fatalf("unsafe manual address was accepted: %q", input)
 		}
 	}
 }
 
-func TestPairingRejectsPrinterCapabilityForAnotherHost(t *testing.T) {
+func TestPairingRejectsMissingPrinterCapability(t *testing.T) {
 	server, dataStore, _, _ := setupServer(t)
 	publicKey, _, err := identity.GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
 	}
 	host := model.Device{
-		ID: "host_remote", OwnerName: "Remote", Hostname: "REMOTE-PC", IP: "192.168.1.30", Address: "http://192.168.1.30:53843",
+		ID: "host_remote", OwnerName: "Remote", Hostname: "REMOTE-PC", IP: "192.168.1.30", Address: "https://192.168.1.30:53843",
 		Fingerprint: identity.Fingerprint(publicKey), PublicKey: publicKey, Status: "online", Access: "discovered", LastSeen: time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := dataStore.UpsertDevice(host); err != nil {
@@ -76,7 +78,7 @@ func TestPairingRejectsPrinterCapabilityForAnotherHost(t *testing.T) {
 	}
 	response := pairingResponse{
 		Device: host, CatalogToken: "catalog-token",
-		Printers: []pairingPrinter{{Printer: model.Printer{ID: "printer_remote", DisplayName: "Office", Status: "ready"}, IPPURI: "ipp://192.168.1.99:53843/ipp/printer_remote/attacker-token"}},
+		Printers: []pairingPrinter{{Printer: model.Printer{ID: "printer_remote", DisplayName: "Office", Status: "ready"}}},
 	}
 	server.remote = &http.Client{Transport: handlerTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -96,6 +98,66 @@ func TestPairingRejectsPrinterCapabilityForAnotherHost(t *testing.T) {
 	}
 	if _, err := dataStore.Printer("printer_remote"); err == nil {
 		t.Fatal("rejected printer capability was persisted")
+	}
+}
+
+func TestPairingRejectsLegacyHTTPAddressBeforeSendingPIN(t *testing.T) {
+	server, dataStore, _, _ := setupServer(t)
+	publicKey, _, err := identity.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := model.Device{
+		ID: "host_legacy_http", OwnerName: "Remote", Hostname: "REMOTE-PC", IP: "192.168.1.30", Address: "http://192.168.1.30:53843",
+		Fingerprint: identity.Fingerprint(publicKey), PublicKey: publicKey, Status: "online", Access: "discovered", LastSeen: time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := dataStore.UpsertDevice(host); err != nil {
+		t.Fatal(err)
+	}
+	outboundRequest := false
+	server.remote = &http.Client{Transport: handlerTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		outboundRequest = true
+		w.WriteHeader(http.StatusBadRequest)
+	})}}
+
+	request := httptest.NewRequest(http.MethodPost, "/v1/devices/host_legacy_http/pair", strings.NewReader(`{"pin":"654321"}`))
+	request.Header.Set("Authorization", "Bearer local-test-token")
+	request.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	server.LocalHandler("local-test-token").ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("legacy HTTP pairing returned %d, want %d: %s", recorder.Code, http.StatusBadRequest, recorder.Body.String())
+	}
+	if outboundRequest {
+		t.Fatal("pairing sent the PIN to a legacy HTTP address")
+	}
+}
+
+func TestRemoteHostEndpointAllowsOnlyCanonicalHTTPSOrigin(t *testing.T) {
+	for _, test := range []struct {
+		address string
+		want    string
+	}{
+		{address: "https://192.168.1.30:53843", want: "https://192.168.1.30:53843/v1/public/pair"},
+		{address: "https://[fd00::30]:53843/", want: "https://[fd00::30]:53843/v1/public/pair"},
+	} {
+		got, err := remoteHostEndpoint(test.address, "/v1/public/pair")
+		if err != nil || got != test.want {
+			t.Fatalf("valid HTTPS origin was rejected: address=%q got=%q err=%v", test.address, got, err)
+		}
+	}
+	for _, address := range []string{
+		"http://192.168.1.30:53843",
+		"https://user@192.168.1.30:53843",
+		"https://192.168.1.30:53843/other",
+		"https://192.168.1.30:53843/%2F",
+		"https://192.168.1.30:53843?target=other",
+		"https://192.168.1.30:53843#fragment",
+	} {
+		if _, err := remoteHostEndpoint(address, "/v1/public/pair"); err == nil {
+			t.Fatalf("unsafe remote origin was accepted: %q", address)
+		}
 	}
 }
 
@@ -135,7 +197,7 @@ func setupServer(t *testing.T) (*Server, *store.Store, model.SelfDevice, *mockSy
 		t.Fatal(err)
 	}
 	system := &mockSystem{}
-	server, err := New(dataStore, system, self, func() error { return nil }, filepath.Join(t.TempDir(), "spool"), false, nil)
+	server, err := New(dataStore, system, self, func() error { return nil }, filepath.Join(t.TempDir(), "spool"), false, nil, DefaultIPPProxyPort)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +221,7 @@ func TestPairedEndpointMovesOnlyAfterSignedIdentityProof(t *testing.T) {
 	clientServer, clientStore, _, _ := setupServer(t)
 	stored := model.Device{
 		ID: hostSelf.ID, OwnerName: hostSelf.OwnerName, Hostname: hostSelf.Hostname,
-		IP: "127.0.0.1", Address: "http://127.0.0.1:53842", Fingerprint: hostSelf.Fingerprint,
+		IP: "127.0.0.1", Address: "https://127.0.0.1:53842", Fingerprint: hostSelf.Fingerprint,
 		Status: "online", Access: "allowed", LastSeen: time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := clientStore.UpsertDevice(stored); err != nil {
@@ -168,7 +230,7 @@ func TestPairedEndpointMovesOnlyAfterSignedIdentityProof(t *testing.T) {
 	clientServer.remote = &http.Client{Transport: handlerTransport{handler: hostServer.PublicHandler()}}
 	candidate := stored
 	candidate.IP = "127.0.0.1"
-	candidate.Address = "http://127.0.0.1:53843"
+	candidate.Address = "https://127.0.0.1:53843"
 	candidate.PublicKey = hostSelf.PublicKey
 	candidate.Access = "discovered"
 	clientServer.verifyDeviceEndpoint(stored, candidate, "test")
@@ -178,10 +240,10 @@ func TestPairedEndpointMovesOnlyAfterSignedIdentityProof(t *testing.T) {
 	}
 
 	rejected := candidate
-	rejected.Address = "http://127.0.0.1:53844"
+	rejected.Address = "https://127.0.0.1:53844"
 	clientServer.remote = &http.Client{Transport: handlerTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"deviceId":"` + hostSelf.ID + `","fingerprint":"` + hostSelf.Fingerprint + `","publicKey":"` + hostSelf.PublicKey + `","address":"http://127.0.0.1:53844","nonce":"invalid","signature":"invalid"}`))
+		_, _ = w.Write([]byte(`{"deviceId":"` + hostSelf.ID + `","fingerprint":"` + hostSelf.Fingerprint + `","publicKey":"` + hostSelf.PublicKey + `","address":"https://127.0.0.1:53844","nonce":"invalid","signature":"invalid"}`))
 	})}}
 	clientServer.verifyDeviceEndpoint(moved, rejected, "test")
 	afterRejected, err := clientStore.Device(hostSelf.ID)
@@ -190,7 +252,7 @@ func TestPairedEndpointMovesOnlyAfterSignedIdentityProof(t *testing.T) {
 	}
 }
 
-func TestPairingReturnsCapabilityURIAndRotatesPIN(t *testing.T) {
+func TestPairingReturnsCapabilityAndRotatesPIN(t *testing.T) {
 	server, dataStore, self, _ := setupServer(t)
 	printer := model.Printer{
 		ID: store.StablePrinterID(self.ID, "Canon_G3010"), SystemName: "Canon_G3010",
@@ -228,8 +290,8 @@ func TestPairingReturnsCapabilityURIAndRotatesPIN(t *testing.T) {
 	if err := json.NewDecoder(recorder.Body).Decode(&response); err != nil {
 		t.Fatal(err)
 	}
-	if len(response.Printers) != 1 || !strings.HasPrefix(response.Printers[0].IPPURI, "ipp://192.168.1.10:53843/ipp/") {
-		t.Fatalf("missing capability URI: %#v", response.Printers)
+	if len(response.Printers) != 1 || response.Printers[0].CapabilityToken == "" {
+		t.Fatalf("missing printer capability: %#v", response.Printers)
 	}
 	if response.CatalogToken == "" {
 		t.Fatal("pairing response did not include a printer catalog capability")
@@ -331,14 +393,16 @@ func TestPrinterCatalogSyncAddsNewSharesWithoutPairingAgain(t *testing.T) {
 	}
 	hostOnClient := model.Device{
 		ID: hostSelf.ID, OwnerName: hostSelf.OwnerName, Hostname: hostSelf.Hostname,
-		IP: "127.0.0.1", Address: "http://host.test", Fingerprint: hostSelf.Fingerprint,
+		IP: "127.0.0.1", Address: "https://host.test", Fingerprint: hostSelf.Fingerprint,
 		Status: "online", Access: "allowed", LastSeen: time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := clientStore.UpsertDevice(hostOnClient); err != nil {
 		t.Fatal(err)
 	}
 	remoteFirst := first
-	remoteFirst.IPPURI = "ipp://host.test/ipp/" + first.ID + "/" + legacyGrant
+	remoteFirst.Address = hostOnClient.Address
+	remoteFirst.IPPURI = "ipp://127.0.0.1:53845/ipp-bridge/" + hostSelf.ID + "/" + first.ID
+	remoteFirst.RemoteToken = legacyGrant
 	if err := clientStore.UpsertRemotePrinters(hostOnClient, []model.Printer{remoteFirst}); err != nil {
 		t.Fatal(err)
 	}
@@ -381,7 +445,7 @@ func TestPrinterCatalogSyncAddsNewSharesWithoutPairingAgain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	storedHost.Address = "http://host-new.test"
+	storedHost.Address = "https://host-new.test"
 	storedHost.IP = "192.168.1.55"
 	if err := clientStore.UpsertDevice(storedHost); err != nil {
 		t.Fatal(err)
@@ -390,8 +454,8 @@ func TestPrinterCatalogSyncAddsNewSharesWithoutPairingAgain(t *testing.T) {
 	if err != nil || !changed || bootstrapped {
 		t.Fatalf("host endpoint reconciliation failed: changed=%t bootstrapped=%t err=%v", changed, bootstrapped, err)
 	}
-	if clientSystem.reconfiguredName != "RelayPrint_Zebra_123456" || clientSystem.reconfiguredOldURI != previousSecond.IPPURI || !strings.HasPrefix(clientSystem.reconfiguredURI, "ipp://host-new.test/ipp/") {
-		t.Fatalf("installed queue endpoint was not rebound: %#v", clientSystem)
+	if clientSystem.reconfiguredName != "" || previousSecond.IPPURI != "ipp://127.0.0.1:53845/ipp-bridge/"+hostSelf.ID+"/"+second.ID {
+		t.Fatalf("host address change should not rewrite the stable loopback queue: %#v previous=%#v", clientSystem, previousSecond)
 	}
 
 	if err := hostStore.SetPrinterShared(first.ID, false); err != nil {
@@ -417,14 +481,14 @@ func TestRemotePrinterInstallAndRemoveUsesNativeQueue(t *testing.T) {
 	server, dataStore, self, system := setupServer(t)
 	device := model.Device{
 		ID: "dev_host", OwnerName: "Remote Owner", Hostname: "REMOTE-01", IP: "192.168.1.30",
-		Address: "http://192.168.1.30:53843", Fingerprint: "11:22:33", Status: "online", Access: "allowed",
+		Address: "https://192.168.1.30:53843", Fingerprint: "11:22:33", Status: "online", Access: "allowed",
 	}
 	if err := dataStore.UpsertDevice(device); err != nil {
 		t.Fatal(err)
 	}
 	printer := model.Printer{
 		ID: "remote_printer", DisplayName: "Remote Canon", HostDeviceID: device.ID, Status: "ready",
-		IPPURI: "ipp://192.168.1.30:53843/ipp/remote_printer/capability-token", Capabilities: []string{"A4"},
+		Address: device.Address, IPPURI: "ipp://127.0.0.1:53845/ipp-bridge/dev_host/remote_printer", RemoteToken: "capability-token", Capabilities: []string{"A4"},
 	}
 	if err := dataStore.UpsertRemotePrinters(device, []model.Printer{printer}); err != nil {
 		t.Fatal(err)
@@ -462,6 +526,120 @@ func TestRemotePrinterInstallAndRemoveUsesNativeQueue(t *testing.T) {
 	}
 }
 
+func TestLocalIPPProxyKeepsCapabilityOutOfQueueURL(t *testing.T) {
+	server, dataStore, _, _ := setupServer(t)
+	publicKey, _, err := identity.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := model.Device{
+		ID: "host_proxy", OwnerName: "Host", Hostname: "HOST", IP: "192.168.1.30", Address: "https://192.168.1.30:53843",
+		Fingerprint: identity.Fingerprint(publicKey), PublicKey: publicKey, Status: "online", Access: "allowed", LastSeen: time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := dataStore.UpsertDevice(device); err != nil {
+		t.Fatal(err)
+	}
+	printer := model.Printer{
+		ID: "printer_proxy", DisplayName: "Proxy Printer", Address: device.Address,
+		IPPURI: "ipp://127.0.0.1:53845/ipp-bridge/host_proxy/printer_proxy", RemoteToken: "sensitive-capability", Status: "ready",
+	}
+	if err := dataStore.UpsertRemotePrinters(device, []model.Printer{printer}); err != nil {
+		t.Fatal(err)
+	}
+	server.remote = &http.Client{Transport: handlerTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/ipp/printer_proxy/sensitive-capability" {
+			t.Fatalf("proxy used unexpected host path: %s", request.URL.Path)
+		}
+		upstreamURI := "https://192.168.1.30:53843/ipp/printer_proxy/sensitive-capability"
+		response := goipp.NewResponse(goipp.DefaultVersion, goipp.StatusOk, 7)
+		response.Operation = goipp.Attributes{
+			goipp.MakeAttr("attributes-charset", goipp.TagCharset, goipp.String("utf-8")),
+			goipp.MakeAttr("attributes-natural-language", goipp.TagLanguage, goipp.String("en")),
+		}
+		response.Printer = goipp.Attributes{
+			goipp.MakeAttr("printer-uri-supported", goipp.TagURI, goipp.String(upstreamURI)),
+			goipp.MakeAttr("printer-icons", goipp.TagURI, goipp.String(upstreamURI+"/icon.png")),
+		}
+		response.Job = goipp.Attributes{
+			goipp.MakeAttr("job-uri", goipp.TagURI, goipp.String(upstreamURI+"/jobs/19")),
+		}
+		w.Header().Set("Content-Type", "application/ipp")
+		if err := response.Encode(w); err != nil {
+			t.Fatal(err)
+		}
+	})}}
+	request := httptest.NewRequest(http.MethodPost, "/ipp-bridge/host_proxy/printer_proxy", strings.NewReader("ipp-request"))
+	request.Header.Set("Content-Type", "application/ipp")
+	recorder := httptest.NewRecorder()
+	server.LocalIPPHandler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("local IPP proxy failed: %d %s", recorder.Code, recorder.Body.String())
+	}
+	if strings.Contains(printer.IPPURI, printer.RemoteToken) {
+		t.Fatal("operating-system queue URL contains the remote capability")
+	}
+	if strings.Contains(recorder.Body.String(), printer.RemoteToken) {
+		t.Fatal("proxied IPP response contains the remote capability")
+	}
+	proxied := &goipp.Message{}
+	if err := proxied.Decode(strings.NewReader(recorder.Body.String())); err != nil {
+		t.Fatalf("proxied IPP response is invalid: %v", err)
+	}
+	for _, attributes := range []goipp.Attributes{proxied.Printer, proxied.Job} {
+		for _, attribute := range attributes {
+			for _, value := range attribute.Values {
+				if value.T == goipp.TagURI && !strings.HasPrefix(value.V.String(), printer.IPPURI) {
+					t.Fatalf("IPP URI was not translated to the loopback queue: %s=%s", attribute.Name, value.V.String())
+				}
+			}
+		}
+	}
+}
+
+func TestLocalIPPProxyRejectsUntranslatedCapability(t *testing.T) {
+	response := goipp.NewResponse(goipp.DefaultVersion, goipp.StatusOk, 11)
+	response.Operation = goipp.Attributes{
+		goipp.MakeAttr("attributes-charset", goipp.TagCharset, goipp.String("utf-8")),
+		goipp.MakeAttr("status-message", goipp.TagText, goipp.String("leaked-sensitive-capability")),
+	}
+	encoded, err := response.EncodeBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sanitizeIPPProxyResponse(
+		encoded,
+		"https://192.168.1.30:53843/ipp/printer_proxy/sensitive-capability",
+		"ipp://127.0.0.1:53845/ipp-bridge/host_proxy/printer_proxy",
+		"sensitive-capability",
+	); err == nil {
+		t.Fatal("IPP response with an untranslated capability was accepted")
+	}
+}
+
+func TestRemoteQueueUsesConfiguredLocalIPPProxyPort(t *testing.T) {
+	server, _, _, _ := setupServer(t)
+	server.ippProxyPort = 54991
+	publicKey, _, err := identity.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := model.Device{
+		ID: "host_dynamic_proxy", Address: "https://192.168.1.31:53843",
+		Fingerprint: identity.Fingerprint(publicKey), PublicKey: publicKey,
+	}
+	printers, err := server.validateRemotePrinterCatalog(device, []pairingPrinter{{
+		Printer:         model.Printer{ID: "printer_dynamic", DisplayName: "Dynamic Proxy Printer"},
+		CapabilityToken: "capability-token",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "ipp://127.0.0.1:54991/ipp-bridge/host_dynamic_proxy/printer_dynamic"
+	if len(printers) != 1 || printers[0].IPPURI != want {
+		t.Fatalf("queue URI did not use configured proxy port: %#v", printers)
+	}
+}
+
 func TestForgetDeviceRemovesQueuesAndRevokesLocalAccess(t *testing.T) {
 	server, dataStore, self, system := setupServer(t)
 	localPrinter := model.Printer{ID: "local_printer", SystemName: "Canon_G3010", DisplayName: "Canon G3010", Status: "ready"}
@@ -471,7 +649,7 @@ func TestForgetDeviceRemovesQueuesAndRevokesLocalAccess(t *testing.T) {
 	if err := dataStore.SetPrinterShared(localPrinter.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	device := model.Device{ID: "dev_host", OwnerName: "Remote Owner", Hostname: "REMOTE-01", IP: "192.168.1.30", Address: "http://192.168.1.30:53843", Fingerprint: "11:22:33", Status: "online", Access: "allowed", LastSeen: "2026-07-14T00:00:00Z"}
+	device := model.Device{ID: "dev_host", OwnerName: "Remote Owner", Hostname: "REMOTE-01", IP: "192.168.1.30", Address: "https://192.168.1.30:53843", Fingerprint: "11:22:33", Status: "online", Access: "allowed", LastSeen: "2026-07-14T00:00:00Z"}
 	if err := dataStore.UpsertDevice(device); err != nil {
 		t.Fatal(err)
 	}
@@ -479,7 +657,7 @@ func TestForgetDeviceRemovesQueuesAndRevokesLocalAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	remotePrinter := model.Printer{ID: "remote_printer", DisplayName: "Remote Canon", HostDeviceID: device.ID, Status: "ready", IPPURI: "ipp://192.168.1.30:53843/ipp/remote_printer/capability-token"}
+	remotePrinter := model.Printer{ID: "remote_printer", DisplayName: "Remote Canon", HostDeviceID: device.ID, Status: "ready", Address: device.Address, IPPURI: "ipp://127.0.0.1:53845/ipp-bridge/dev_host/remote_printer", RemoteToken: "capability-token"}
 	if err := dataStore.UpsertRemotePrinters(device, []model.Printer{remotePrinter}); err != nil {
 		t.Fatal(err)
 	}
@@ -528,7 +706,7 @@ func TestManualProbeAddsDiscoveredDeviceWithoutTrustingPrinters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if device.Access != "discovered" || device.IP != "192.168.1.30" || device.Address != "http://192.168.1.30:53843" || len(device.PrinterIDs) != 0 {
+	if device.Access != "discovered" || device.IP != "192.168.1.30" || device.Address != "https://192.168.1.30:53843" || len(device.PrinterIDs) != 0 {
 		t.Fatalf("manual probe stored unexpected trust: %#v", device)
 	}
 }
@@ -634,12 +812,14 @@ func TestClientStateMergesOnlyItsRemoteHostJobs(t *testing.T) {
 	}
 
 	clientServer.remote = &http.Client{Transport: handlerTransport{handler: hostServer.PublicHandler()}}
-	hostDevice := model.Device{ID: hostSelf.ID, OwnerName: hostSelf.OwnerName, Hostname: hostSelf.Hostname, IP: "127.0.0.1", Address: "http://host.test", Fingerprint: hostSelf.Fingerprint, Status: "online", Access: "allowed", LastSeen: "2026-07-14T00:00:00Z"}
+	hostDevice := model.Device{ID: hostSelf.ID, OwnerName: hostSelf.OwnerName, Hostname: hostSelf.Hostname, IP: "127.0.0.1", Address: "https://host.test", Fingerprint: hostSelf.Fingerprint, Status: "online", Access: "allowed", LastSeen: "2026-07-14T00:00:00Z"}
 	if err := clientStore.UpsertDevice(hostDevice); err != nil {
 		t.Fatal(err)
 	}
 	remotePrinter := printer
-	remotePrinter.IPPURI = "ipp://host.test/ipp/" + printer.ID + "/" + token
+	remotePrinter.Address = hostDevice.Address
+	remotePrinter.IPPURI = "ipp://127.0.0.1:53845/ipp-bridge/" + hostSelf.ID + "/" + printer.ID
+	remotePrinter.RemoteToken = token
 	if err := clientStore.UpsertRemotePrinters(hostDevice, []model.Printer{remotePrinter}); err != nil {
 		t.Fatal(err)
 	}
@@ -675,11 +855,11 @@ func TestClientStateMergesOnlyItsRemoteHostJobs(t *testing.T) {
 
 func TestRemoteCancelPreservesHostError(t *testing.T) {
 	clientServer, clientStore, clientSelf, _ := setupServer(t)
-	hostDevice := model.Device{ID: "host_device", OwnerName: "Host", Hostname: "HOST-01", IP: "127.0.0.1", Address: "http://host.test", Status: "online", Access: "allowed", LastSeen: "2026-07-14T00:00:00Z"}
+	hostDevice := model.Device{ID: "host_device", OwnerName: "Host", Hostname: "HOST-01", IP: "127.0.0.1", Address: "https://host.test", Status: "online", Access: "allowed", LastSeen: "2026-07-14T00:00:00Z"}
 	if err := clientStore.UpsertDevice(hostDevice); err != nil {
 		t.Fatal(err)
 	}
-	printer := model.Printer{ID: "printer_host", DisplayName: "Canon G3010", IPPURI: "ipp://host.test/ipp/printer_host/grant-token", Status: "ready"}
+	printer := model.Printer{ID: "printer_host", DisplayName: "Canon G3010", Address: hostDevice.Address, IPPURI: "ipp://127.0.0.1:53845/ipp-bridge/host_device/printer_host", RemoteToken: "grant-token", Status: "ready"}
 	if err := clientStore.UpsertRemotePrinters(hostDevice, []model.Printer{printer}); err != nil {
 		t.Fatal(err)
 	}

@@ -14,6 +14,7 @@ type ReadyRecord = {
   token: string;
   deviceId: string;
   lanPort: number;
+  ippProxyPort: number;
   pid: number;
 };
 
@@ -56,6 +57,9 @@ export class AgentClient {
       const dataPath = join(app.getPath("userData"), "agent");
       this.logger.info("agent_spawn", { agentPath, platform: process.platform, arch: process.arch });
       const args = ["--data-dir", dataPath, "--log-dir", this.logDir];
+      if (!app.isPackaged) {
+        args.push("--ipp-proxy-port=0");
+      }
       if (app.isPackaged && process.platform === "darwin") {
         args.push("--local-network-permission-declared=true");
       }

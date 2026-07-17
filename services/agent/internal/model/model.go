@@ -33,6 +33,7 @@ type Printer struct {
 	OwnerName    string   `json:"ownerName"`
 	Address      string   `json:"address"`
 	IPPURI       string   `json:"-"`
+	RemoteToken  string   `json:"-"`
 	CanInstall   bool     `json:"canInstall"`
 	Source       string   `json:"source"`
 	Status       string   `json:"status"`

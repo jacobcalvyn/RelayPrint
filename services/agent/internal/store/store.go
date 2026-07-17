@@ -1,8 +1,13 @@
 package store
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"crypto/subtle"
+	"crypto/tls"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,10 +21,12 @@ import (
 
 	"relayprint/services/agent/internal/identity"
 	"relayprint/services/agent/internal/model"
+	"relayprint/services/agent/internal/secretstore"
 )
 
 type Store struct {
-	db *sql.DB
+	db        *sql.DB
+	secretKey []byte
 }
 
 var (
@@ -31,6 +38,8 @@ var (
 )
 
 const (
+	secretPrefix             = "enc:v1:"
+	currentLANProtocol       = "3"
 	deviceOnlineTTL          = 3 * time.Minute
 	staleDiscoveredRetention = 24 * time.Hour
 	pairingAttemptWindow     = 10 * time.Minute
@@ -40,16 +49,29 @@ const (
 )
 
 func Open(path string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dataDir := filepath.Dir(path)
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create data directory: %w", err)
+	}
+	secretKey, err := secretstore.MasterKey(dataDir)
+	if err != nil {
+		return nil, fmt.Errorf("open operating-system secret store: %w", err)
 	}
 	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)")
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db}
+	s := &Store{db: db, secretKey: secretKey}
 	if err := s.migrate(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := s.migrateSecrets(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := s.migrateLANProtocol(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -73,6 +95,7 @@ CREATE TABLE IF NOT EXISTS printers (
   owner_name TEXT NOT NULL,
   address TEXT NOT NULL DEFAULT '',
   ipp_uri TEXT NOT NULL DEFAULT '',
+  remote_token TEXT NOT NULL DEFAULT '',
   source TEXT NOT NULL,
   status TEXT NOT NULL,
   shared INTEGER NOT NULL DEFAULT 0,
@@ -140,6 +163,9 @@ CREATE INDEX IF NOT EXISTS idx_jobs_printer_status ON jobs(printer_id, status, s
 	if _, err := s.db.Exec(`ALTER TABLE printers ADD COLUMN ipp_uri TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 		return err
 	}
+	if _, err := s.db.Exec(`ALTER TABLE printers ADD COLUMN remote_token TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+		return err
+	}
 	if _, err := s.db.Exec(`ALTER TABLE jobs ADD COLUMN native_job_id TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 		return err
 	}
@@ -159,7 +185,210 @@ CREATE INDEX IF NOT EXISTS idx_jobs_printer_status ON jobs(printer_id, status, s
 	if _, err := s.db.Exec(`UPDATE printer_grants SET revoked = 1 WHERE revoked = 0 AND device_id IN (SELECT id FROM devices WHERE access = 'blocked')`); err != nil {
 		return err
 	}
+	// LAN protocol versions before TLS could leave plaintext endpoints in a
+	// current-version development database. Never retain those endpoints as a
+	// pairing or capability target; discovery will repopulate a verified HTTPS
+	// address when the peer is seen again.
+	if _, err := s.db.Exec(`UPDATE devices SET address = '' WHERE address <> '' AND (address <> TRIM(address) OR SUBSTR(address, 1, 8) <> 'https://')`); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (s *Store) sealSecret(value string) (string, error) {
+	if value == "" {
+		return value, nil
+	}
+	block, err := aes.NewCipher(s.secretKey)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	sealed := gcm.Seal(nonce, nonce, []byte(value), nil)
+	return secretPrefix + base64.RawStdEncoding.EncodeToString(sealed), nil
+}
+
+func (s *Store) openSecret(value string) (string, error) {
+	if value == "" {
+		return "", nil
+	}
+	if !strings.HasPrefix(value, secretPrefix) {
+		return value, nil
+	}
+	encoded := strings.TrimPrefix(value, secretPrefix)
+	sealed, err := base64.RawStdEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", errors.New("stored secret is corrupted")
+	}
+	block, err := aes.NewCipher(s.secretKey)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	if len(sealed) < gcm.NonceSize() {
+		return "", errors.New("stored secret is truncated")
+	}
+	plain, err := gcm.Open(nil, sealed[:gcm.NonceSize()], sealed[gcm.NonceSize():], nil)
+	if err != nil {
+		return "", errors.New("stored secret could not be decrypted")
+	}
+	return string(plain), nil
+}
+
+// normalizeStoredSecret preserves valid envelopes and seals every other value
+// as opaque plaintext. In particular, an external token that happens to start
+// with secretPrefix must never be trusted as an internal encrypted envelope.
+func (s *Store) normalizeStoredSecret(value string) (string, error) {
+	if value == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(value, secretPrefix) {
+		if _, err := s.openSecret(value); err == nil {
+			return value, nil
+		}
+	}
+	return s.sealSecret(value)
+}
+
+func (s *Store) migrateSecrets() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	type target struct {
+		table string
+		key   string
+		key2  string
+		value string
+	}
+	targets := []target{}
+	var privateKey string
+	if err := tx.QueryRow(`SELECT value FROM settings WHERE key = 'identity_private'`).Scan(&privateKey); err == nil {
+		targets = append(targets, target{table: "settings", key: "identity_private", value: privateKey})
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	rows, err := tx.Query(`SELECT id, catalog_token FROM devices WHERE catalog_token <> ''`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id, value string
+		if err := rows.Scan(&id, &value); err != nil {
+			rows.Close()
+			return err
+		}
+		targets = append(targets, target{table: "devices", key: id, value: value})
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	rows, err = tx.Query(`SELECT printer_id, device_id, token FROM printer_grants WHERE token <> ''`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var printerID, deviceID, value string
+		if err := rows.Scan(&printerID, &deviceID, &value); err != nil {
+			rows.Close()
+			return err
+		}
+		targets = append(targets, target{table: "printer_grants", key: printerID, key2: deviceID, value: value})
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	rows, err = tx.Query(`SELECT id, remote_token FROM printers WHERE remote_token <> ''`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id, value string
+		if err := rows.Scan(&id, &value); err != nil {
+			rows.Close()
+			return err
+		}
+		targets = append(targets, target{table: "printers", key: id, value: value})
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, item := range targets {
+		sealed, err := s.normalizeStoredSecret(item.value)
+		if err != nil {
+			return err
+		}
+		if sealed == item.value {
+			continue
+		}
+		switch item.table {
+		case "settings":
+			_, err = tx.Exec(`UPDATE settings SET value = ? WHERE key = ?`, sealed, item.key)
+		case "devices":
+			_, err = tx.Exec(`UPDATE devices SET catalog_token = ? WHERE id = ?`, sealed, item.key)
+		case "printer_grants":
+			_, err = tx.Exec(`UPDATE printer_grants SET token = ? WHERE printer_id = ? AND device_id = ?`, sealed, item.key, item.key2)
+		case "printers":
+			_, err = tx.Exec(`UPDATE printers SET remote_token = ? WHERE id = ?`, sealed, item.key)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) migrateLANProtocol() error {
+	var version string
+	err := s.db.QueryRow(`SELECT value FROM settings WHERE key = 'lan_protocol_version'`).Scan(&version)
+	if err == nil && version == currentLANProtocol {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var paired int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM devices WHERE access IN ('allowed', 'blocked')`).Scan(&paired); err != nil {
+		return err
+	}
+	if paired > 0 {
+		if _, err := tx.Exec(`UPDATE devices SET access = 'discovered', address = '', catalog_token = '', printer_ids = '[]' WHERE access IN ('allowed', 'blocked')`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE printer_grants SET revoked = 1`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE printers SET status = 'offline', shared = 0, ipp_uri = '', remote_token = '' WHERE source = 'remote'`); err != nil {
+			return err
+		}
+		pin, err := identity.PairingPIN()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE settings SET value = ? WHERE key = 'pairing_pin'`, pin); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO settings(key, value) VALUES('lan_protocol_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, currentLANProtocol); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) EnsureSelf(ownerName, hostname string) (model.SelfDevice, error) {
@@ -181,7 +410,7 @@ func (s *Store) EnsureSelf(ownerName, hostname string) (model.SelfDevice, error)
 			err = s.setSetting("identity_public", publicKey)
 		}
 		if err == nil {
-			err = s.setSetting("identity_private", privateKey)
+			err = s.setSecretSetting("identity_private", privateKey)
 		}
 	}
 	if err != nil {
@@ -341,16 +570,44 @@ func (s *Store) setting(key string) (string, error) {
 }
 
 func (s *Store) SignIdentity(message []byte) (string, error) {
-	privateKey, err := s.setting("identity_private")
+	privateKey, err := s.secretSetting("identity_private")
 	if err != nil {
 		return "", err
 	}
 	return identity.Sign(privateKey, message)
 }
 
+func (s *Store) TLSCertificate(self model.SelfDevice) (tls.Certificate, error) {
+	privateKey, err := s.secretSetting("identity_private")
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	certPEM, keyPEM, err := identity.Certificate(privateKey, self.ID, self.Hostname)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	return tls.X509KeyPair(certPEM, keyPEM)
+}
+
 func (s *Store) setSetting(key, value string) error {
 	_, err := s.db.Exec(`INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
 	return err
+}
+
+func (s *Store) secretSetting(key string) (string, error) {
+	value, err := s.setting(key)
+	if err != nil {
+		return "", err
+	}
+	return s.openSecret(value)
+}
+
+func (s *Store) setSecretSetting(key, value string) error {
+	sealed, err := s.sealSecret(value)
+	if err != nil {
+		return err
+	}
+	return s.setSetting(key, sealed)
 }
 
 func (s *Store) ReplaceLocalPrinters(self model.SelfDevice, printers []model.Printer) error {
@@ -381,8 +638,8 @@ func (s *Store) ReplaceLocalPrinters(self model.SelfDevice, printers []model.Pri
 	for _, printer := range printers {
 		caps, _ := json.Marshal(printer.Capabilities)
 		_, err = tx.Exec(`
-INSERT INTO printers(id, system_name, display_name, host_device_id, host_name, owner_name, address, ipp_uri, source, status, shared, is_default, capabilities, updated_at)
-VALUES(?, ?, ?, ?, ?, ?, '', '', 'local', ?, 0, 0, ?, ?)
+INSERT INTO printers(id, system_name, display_name, host_device_id, host_name, owner_name, address, ipp_uri, remote_token, source, status, shared, is_default, capabilities, updated_at)
+VALUES(?, ?, ?, ?, ?, ?, '', '', '', 'local', ?, 0, 0, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
   system_name = excluded.system_name,
   display_name = excluded.display_name,
@@ -409,7 +666,11 @@ func (s *Store) UpsertDevice(device model.Device) error {
 		return errors.New("invalid device access")
 	}
 	ids, _ := json.Marshal(device.PrinterIDs)
-	_, err := s.db.Exec(`
+	catalogToken, err := s.sealSecret(device.CatalogToken)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`
 	INSERT INTO devices(id, owner_name, hostname, ip, address, fingerprint, public_key, catalog_token, status, access, printer_ids, last_seen)
 	VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(id) DO UPDATE SET
@@ -423,7 +684,7 @@ func (s *Store) UpsertDevice(device model.Device) error {
 	  status = CASE WHEN devices.access IN ('allowed', 'blocked') AND excluded.access = 'discovered' THEN devices.status ELSE excluded.status END,
 	  printer_ids = CASE WHEN devices.access IN ('allowed', 'blocked') AND excluded.access = 'discovered' THEN devices.printer_ids ELSE excluded.printer_ids END,
 	  last_seen = CASE WHEN devices.access IN ('allowed', 'blocked') AND excluded.access = 'discovered' THEN devices.last_seen ELSE excluded.last_seen END`,
-		device.ID, device.OwnerName, device.Hostname, device.IP, device.Address, device.Fingerprint, device.PublicKey, device.CatalogToken,
+		device.ID, device.OwnerName, device.Hostname, device.IP, device.Address, device.Fingerprint, device.PublicKey, catalogToken,
 		device.Status, device.Access, string(ids), device.LastSeen)
 	return err
 }
@@ -435,6 +696,9 @@ func (s *Store) Device(id string) (model.Device, error) {
 		&device.ID, &device.OwnerName, &device.Hostname, &device.IP, &device.Address, &device.Fingerprint,
 		&device.PublicKey, &device.CatalogToken, &device.Status, &device.Access, &printerIDs, &device.LastSeen,
 	)
+	if err == nil {
+		device.CatalogToken, err = s.openSecret(device.CatalogToken)
+	}
 	if err == nil {
 		_ = json.Unmarshal([]byte(printerIDs), &device.PrinterIDs)
 	}
@@ -456,7 +720,7 @@ func (s *Store) UpsertRemotePrinters(device model.Device, printers []model.Print
 	}
 	printerIDs := make([]string, 0, len(printers))
 	for _, printer := range printers {
-		if printer.ID == "" || printer.IPPURI == "" {
+		if printer.ID == "" || printer.IPPURI == "" || printer.RemoteToken == "" {
 			continue
 		}
 		printerIDs = append(printerIDs, printer.ID)
@@ -469,21 +733,26 @@ func (s *Store) UpsertRemotePrinters(device model.Device, printers []model.Print
 			return err
 		}
 		caps, _ := json.Marshal(printer.Capabilities)
+		remoteToken, err := s.sealSecret(printer.RemoteToken)
+		if err != nil {
+			return err
+		}
 		_, err = tx.Exec(`
-INSERT INTO printers(id, system_name, display_name, host_device_id, host_name, owner_name, address, ipp_uri, source, status, shared, is_default, capabilities, updated_at)
-VALUES(?, '', ?, ?, ?, ?, ?, ?, 'remote', ?, 1, 0, ?, ?)
+INSERT INTO printers(id, system_name, display_name, host_device_id, host_name, owner_name, address, ipp_uri, remote_token, source, status, shared, is_default, capabilities, updated_at)
+VALUES(?, '', ?, ?, ?, ?, ?, ?, ?, 'remote', ?, 1, 0, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
   display_name = excluded.display_name,
   host_name = excluded.host_name,
   owner_name = excluded.owner_name,
   address = excluded.address,
   ipp_uri = excluded.ipp_uri,
+  remote_token = excluded.remote_token,
   status = excluded.status,
   shared = 1,
   capabilities = excluded.capabilities,
   updated_at = excluded.updated_at
 WHERE printers.source = 'remote' AND printers.host_device_id = excluded.host_device_id`,
-			printer.ID, printer.DisplayName, device.ID, device.Hostname, device.OwnerName, device.IP, printer.IPPURI,
+			printer.ID, printer.DisplayName, device.ID, device.Hostname, device.OwnerName, device.Address, printer.IPPURI, remoteToken,
 			printer.Status, string(caps), now)
 		if err != nil {
 			return err
@@ -557,15 +826,18 @@ func (s *Store) Printer(id string) (model.Printer, error) {
 	var p model.Printer
 	var caps string
 	var legacyDefault bool
-	err := s.db.QueryRow(`SELECT id, system_name, display_name, host_device_id, host_name, owner_name, address, ipp_uri, source, status, shared, is_default, capabilities, updated_at FROM printers WHERE id = ?`, id).Scan(
-		&p.ID, &p.SystemName, &p.DisplayName, &p.HostDeviceID, &p.HostName, &p.OwnerName, &p.Address, &p.IPPURI, &p.Source, &p.Status, &p.Shared, &legacyDefault, &caps, &p.UpdatedAt,
+	err := s.db.QueryRow(`SELECT id, system_name, display_name, host_device_id, host_name, owner_name, address, ipp_uri, remote_token, source, status, shared, is_default, capabilities, updated_at FROM printers WHERE id = ?`, id).Scan(
+		&p.ID, &p.SystemName, &p.DisplayName, &p.HostDeviceID, &p.HostName, &p.OwnerName, &p.Address, &p.IPPURI, &p.RemoteToken, &p.Source, &p.Status, &p.Shared, &legacyDefault, &caps, &p.UpdatedAt,
 	)
+	if err == nil {
+		p.RemoteToken, err = s.openSecret(p.RemoteToken)
+	}
 	if err == nil {
 		_ = json.Unmarshal([]byte(caps), &p.Capabilities)
 		if p.Capabilities == nil {
 			p.Capabilities = []string{}
 		}
-		p.CanInstall = p.IPPURI != ""
+		p.CanInstall = p.IPPURI != "" && p.RemoteToken != ""
 	}
 	return p, err
 }
@@ -709,7 +981,7 @@ func (s *Store) EnsurePrinterGrant(printerID, deviceID string) (string, error) {
 	var token string
 	err := s.db.QueryRow(`SELECT token FROM printer_grants WHERE printer_id = ? AND device_id = ? AND revoked = 0`, printerID, deviceID).Scan(&token)
 	if err == nil {
-		return token, nil
+		return s.openSecret(token)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return "", err
@@ -718,21 +990,44 @@ func (s *Store) EnsurePrinterGrant(printerID, deviceID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	_, err = s.db.Exec(`INSERT INTO printer_grants(printer_id, device_id, token, revoked, created_at) VALUES(?, ?, ?, 0, ?) ON CONFLICT(printer_id, device_id) DO UPDATE SET token = excluded.token, revoked = 0, created_at = excluded.created_at`, printerID, deviceID, token, time.Now().UTC().Format(time.RFC3339))
+	sealed, err := s.sealSecret(token)
+	if err != nil {
+		return "", err
+	}
+	_, err = s.db.Exec(`INSERT INTO printer_grants(printer_id, device_id, token, revoked, created_at) VALUES(?, ?, ?, 0, ?) ON CONFLICT(printer_id, device_id) DO UPDATE SET token = excluded.token, revoked = 0, created_at = excluded.created_at`, printerID, deviceID, sealed, time.Now().UTC().Format(time.RFC3339))
 	return token, err
 }
 
 func (s *Store) ValidatePrinterGrant(printerID, token string) (string, error) {
-	var deviceID string
-	err := s.db.QueryRow(`
-SELECT g.device_id
+	rows, err := s.db.Query(`
+SELECT g.device_id, g.token
 FROM printer_grants g
 JOIN printers p ON p.id = g.printer_id
 LEFT JOIN devices d ON d.id = g.device_id
-WHERE g.printer_id = ? AND g.token = ? AND g.revoked = 0
+WHERE g.printer_id = ? AND g.revoked = 0
   AND p.source = 'local' AND p.shared = 1
-  AND (g.device_id = p.host_device_id OR d.access = 'allowed')`, printerID, token).Scan(&deviceID)
-	return deviceID, err
+  AND (g.device_id = p.host_device_id OR d.access = 'allowed')`, printerID)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var deviceID, stored string
+		if err := rows.Scan(&deviceID, &stored); err != nil {
+			return "", err
+		}
+		plain, err := s.openSecret(stored)
+		if err != nil {
+			return "", err
+		}
+		if secureEqual(plain, token) {
+			return deviceID, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	return "", sql.ErrNoRows
 }
 
 // EnsureDeviceCatalogToken returns the durable capability used by one paired
@@ -746,13 +1041,17 @@ func (s *Store) EnsureDeviceCatalogToken(deviceID string) (string, error) {
 		return "", errors.New("device is not allowed")
 	}
 	if token != "" {
-		return token, nil
+		return s.openSecret(token)
 	}
 	generated, err := identity.Token()
 	if err != nil {
 		return "", err
 	}
-	result, err := s.db.Exec(`UPDATE devices SET catalog_token = ? WHERE id = ? AND access = 'allowed' AND catalog_token = ''`, generated, deviceID)
+	sealed, err := s.sealSecret(generated)
+	if err != nil {
+		return "", err
+	}
+	result, err := s.db.Exec(`UPDATE devices SET catalog_token = ? WHERE id = ? AND access = 'allowed' AND catalog_token = ''`, sealed, deviceID)
 	if err != nil {
 		return "", err
 	}
@@ -765,7 +1064,7 @@ func (s *Store) EnsureDeviceCatalogToken(deviceID string) (string, error) {
 	if token == "" {
 		return "", errors.New("catalog token was not created")
 	}
-	return token, nil
+	return s.openSecret(token)
 }
 
 // AuthorizeDeviceCatalog accepts the durable catalog capability. For upgrades
@@ -781,17 +1080,37 @@ func (s *Store) AuthorizeDeviceCatalog(deviceID, token string) (string, bool, er
 	if access != "allowed" {
 		return "", false, errors.New("device is not allowed")
 	}
-	if catalogToken != "" && catalogToken == token {
-		return catalogToken, false, nil
-	}
-	var activeGrant int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM printer_grants WHERE device_id = ? AND token = ? AND revoked = 0`, deviceID, token).Scan(&activeGrant); err != nil {
+	plainCatalogToken, err := s.openSecret(catalogToken)
+	if err != nil {
 		return "", false, err
 	}
-	if activeGrant == 0 {
+	if plainCatalogToken != "" && secureEqual(plainCatalogToken, token) {
+		return plainCatalogToken, false, nil
+	}
+	rows, err := s.db.Query(`SELECT token FROM printer_grants WHERE device_id = ? AND revoked = 0`, deviceID)
+	if err != nil {
+		return "", false, err
+	}
+	defer rows.Close()
+	activeGrant := false
+	for rows.Next() {
+		var stored string
+		if err := rows.Scan(&stored); err != nil {
+			return "", false, err
+		}
+		plain, err := s.openSecret(stored)
+		if err != nil {
+			return "", false, err
+		}
+		activeGrant = activeGrant || secureEqual(plain, token)
+	}
+	if err := rows.Err(); err != nil {
+		return "", false, err
+	}
+	if !activeGrant {
 		return "", false, errors.New("invalid catalog capability")
 	}
-	catalogToken, err := s.EnsureDeviceCatalogToken(deviceID)
+	catalogToken, err = s.EnsureDeviceCatalogToken(deviceID)
 	return catalogToken, true, err
 }
 
@@ -858,7 +1177,7 @@ func (s *Store) createJob(job model.Job, maxActive int, token string, authorized
 	}
 	defer tx.Rollback()
 	if authorized {
-		if err := validatePrinterGrantTx(tx, job.PrinterID, job.OwnerDeviceID, token); err != nil {
+		if err := s.validatePrinterGrantTx(tx, job.PrinterID, job.OwnerDeviceID, token); err != nil {
 			return err
 		}
 	}
@@ -1009,7 +1328,7 @@ func (s *Store) AttachJobDocumentAuthorized(id, filePath, printerID, deviceID, t
 		return err
 	}
 	defer tx.Rollback()
-	if err := validatePrinterGrantTx(tx, printerID, deviceID, token); err != nil {
+	if err := s.validatePrinterGrantTx(tx, printerID, deviceID, token); err != nil {
 		return err
 	}
 	result, err := tx.Exec(`UPDATE jobs SET file_path = ?, status = 'queued', updated_at = ? WHERE id = ? AND printer_id = ? AND owner_device_id = ? AND file_path = '' AND status = 'held'`, filePath, time.Now().UTC().Format(time.RFC3339), id, printerID, deviceID)
@@ -1023,23 +1342,28 @@ func (s *Store) AttachJobDocumentAuthorized(id, filePath, printerID, deviceID, t
 	return tx.Commit()
 }
 
-func validatePrinterGrantTx(tx *sql.Tx, printerID, deviceID, token string) error {
-	var valid int
+func (s *Store) validatePrinterGrantTx(tx *sql.Tx, printerID, deviceID, token string) error {
+	var stored string
 	err := tx.QueryRow(`
-SELECT COUNT(*)
+SELECT g.token
 FROM printer_grants g
 JOIN printers p ON p.id = g.printer_id
 LEFT JOIN devices d ON d.id = g.device_id
-WHERE g.printer_id = ? AND g.device_id = ? AND g.token = ? AND g.revoked = 0
+WHERE g.printer_id = ? AND g.device_id = ? AND g.revoked = 0
   AND p.source = 'local' AND p.shared = 1
-  AND (g.device_id = p.host_device_id OR d.access = 'allowed')`, printerID, deviceID, token).Scan(&valid)
+  AND (g.device_id = p.host_device_id OR d.access = 'allowed')`, printerID, deviceID).Scan(&stored)
 	if err != nil {
-		return err
+		return ErrPrinterGrantInvalid
 	}
-	if valid != 1 {
+	plain, err := s.openSecret(stored)
+	if err != nil || !secureEqual(plain, token) {
 		return ErrPrinterGrantInvalid
 	}
 	return nil
+}
+
+func secureEqual(left, right string) bool {
+	return len(left) == len(right) && subtle.ConstantTimeCompare([]byte(left), []byte(right)) == 1
 }
 
 func (s *Store) IPPJobID(relayJobID string) (int, error) {
@@ -1163,7 +1487,7 @@ func (s *Store) State(self model.SelfDevice) (model.State, error) {
 }
 
 func (s *Store) printers() ([]model.Printer, error) {
-	rows, err := s.db.Query(`SELECT id, system_name, display_name, host_device_id, host_name, owner_name, address, ipp_uri, source, status, shared, is_default, capabilities, updated_at FROM printers ORDER BY source, display_name`)
+	rows, err := s.db.Query(`SELECT id, system_name, display_name, host_device_id, host_name, owner_name, address, ipp_uri, remote_token, source, status, shared, is_default, capabilities, updated_at FROM printers ORDER BY source, display_name`)
 	if err != nil {
 		return nil, err
 	}
@@ -1173,14 +1497,18 @@ func (s *Store) printers() ([]model.Printer, error) {
 		var p model.Printer
 		var caps string
 		var legacyDefault bool
-		if err := rows.Scan(&p.ID, &p.SystemName, &p.DisplayName, &p.HostDeviceID, &p.HostName, &p.OwnerName, &p.Address, &p.IPPURI, &p.Source, &p.Status, &p.Shared, &legacyDefault, &caps, &p.UpdatedAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.SystemName, &p.DisplayName, &p.HostDeviceID, &p.HostName, &p.OwnerName, &p.Address, &p.IPPURI, &p.RemoteToken, &p.Source, &p.Status, &p.Shared, &legacyDefault, &caps, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		p.RemoteToken, err = s.openSecret(p.RemoteToken)
+		if err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(caps), &p.Capabilities)
 		if p.Capabilities == nil {
 			p.Capabilities = []string{}
 		}
-		p.CanInstall = p.IPPURI != ""
+		p.CanInstall = p.IPPURI != "" && p.RemoteToken != ""
 		items = append(items, p)
 	}
 	return items, rows.Err()
@@ -1201,6 +1529,10 @@ func (s *Store) devicesAt(now time.Time) ([]model.Device, error) {
 		var d model.Device
 		var ids string
 		if err := rows.Scan(&d.ID, &d.OwnerName, &d.Hostname, &d.IP, &d.Address, &d.Fingerprint, &d.PublicKey, &d.CatalogToken, &d.Status, &d.Access, &ids, &d.LastSeen); err != nil {
+			return nil, err
+		}
+		d.CatalogToken, err = s.openSecret(d.CatalogToken)
+		if err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(ids), &d.PrinterIDs)
@@ -1276,8 +1608,8 @@ func (s *Store) SeedDemo(self model.SelfDevice) error {
 		}
 	}
 	devices := []model.Device{
-		{ID: "dev_finance", OwnerName: "Finance", Hostname: "PC-FINANCE-01", IP: "192.168.1.42", Address: "http://192.168.1.42:53843", Fingerprint: "C4:8A:17:29:53:11", Status: "online", Access: "allowed", PrinterIDs: []string{"remote_brother"}, LastSeen: now},
-		{ID: "dev_admin", OwnerName: "Admin", Hostname: "MAC-ADMIN", IP: "192.168.1.31", Address: "http://192.168.1.31:53843", Fingerprint: "8B:20:94:6D:10:72", Status: "online", Access: "discovered", PrinterIDs: []string{}, LastSeen: now},
+		{ID: "dev_finance", OwnerName: "Finance", Hostname: "PC-FINANCE-01", IP: "192.168.1.42", Address: "https://192.168.1.42:53843", Fingerprint: "C4:8A:17:29:53:11", Status: "online", Access: "allowed", PrinterIDs: []string{"remote_brother"}, LastSeen: now},
+		{ID: "dev_admin", OwnerName: "Admin", Hostname: "MAC-ADMIN", IP: "192.168.1.31", Address: "https://192.168.1.31:53843", Fingerprint: "8B:20:94:6D:10:72", Status: "online", Access: "discovered", PrinterIDs: []string{}, LastSeen: now},
 	}
 	for _, d := range devices {
 		if err := s.UpsertDevice(d); err != nil {

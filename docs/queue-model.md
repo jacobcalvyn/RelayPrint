@@ -1,6 +1,6 @@
 # Print queue model
 
-The printer host is authoritative for every RelayPrint job. A client operating-system queue submits IPP operations to the host, and the host records, authorizes, spools, submits, monitors, and cancels the job.
+The printer host is authoritative for every RelayPrint job. A client operating-system queue submits IPP operations to a loopback-only bridge. That bridge forwards them to the paired host over pinned TLS, and the host records, authorizes, spools, submits, monitors, and cancels the job. Capability tokens remain encrypted in RelayPrint storage and never appear in the operating-system queue URI.
 
 ## Visibility and privacy
 

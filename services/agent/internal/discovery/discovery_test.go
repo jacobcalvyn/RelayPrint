@@ -31,18 +31,27 @@ func TestEntryToDeviceHandlesNilEntry(t *testing.T) {
 }
 
 func TestEntryToDeviceUsesPrivateIPv4Address(t *testing.T) {
+	publicKey, _, err := identity.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fingerprint := identity.Fingerprint(publicKey)
 	entry := zeroconf.NewServiceEntry("Office", ServiceType, "local.")
 	entry.Port = 53843
-	entry.Text = []string{"id=dev_office", "owner=Office", "host=OFFICE-PC", "fp=AA:BB", "v=1"}
+	entry.Text = []string{"id=dev_office", "owner=Office", "host=OFFICE-PC", "fp=" + fingerprint, "pk=" + publicKey, "v=3"}
 	entry.AddrIPv4 = append(entry.AddrIPv4, []byte{192, 168, 1, 44})
 	device := entryToDevice(entry)
-	if device.ID != "dev_office" || device.Address != "http://192.168.1.44:53843" {
+	if device.ID != "dev_office" || device.Address != "https://192.168.1.44:53843" || device.PublicKey != publicKey {
 		t.Fatalf("unexpected discovery device: %#v", device)
 	}
 }
 
 func TestDiscoveryPacketRequiresCompatibleIdentity(t *testing.T) {
-	service := &Service{self: model.SelfDevice{ID: "self", OwnerName: "Owner", Hostname: "HOST", Fingerprint: "self-fingerprint"}, lanPort: DefaultLANPort}
+	publicKey, _, err := identity.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{self: model.SelfDevice{ID: "self", OwnerName: "Owner", Hostname: "HOST", Fingerprint: identity.Fingerprint(publicKey), PublicKey: publicKey}, lanPort: DefaultLANPort}
 	payload, err := json.Marshal(service.packetFor("announce"))
 	if err != nil {
 		t.Fatal(err)
@@ -126,7 +135,7 @@ func TestFetchDeviceVerifiesAnnouncedIdentity(t *testing.T) {
 	service := &Service{
 		self: model.SelfDevice{ID: "self"},
 		httpClient: &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
-			body := `{"device":{"id":"peer-1","ownerName":"Office","hostname":"OFFICE-PC","fingerprint":"` + fingerprint + `","publicKey":"` + publicKey + `"},"protocolVersion":2}`
+			body := `{"device":{"id":"peer-1","ownerName":"Office","hostname":"OFFICE-PC","fingerprint":"` + fingerprint + `","publicKey":"` + publicKey + `"},"protocolVersion":3}`
 			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), Request: request}, nil
 		})},
 	}
@@ -135,8 +144,9 @@ func TestFetchDeviceVerifiesAnnouncedIdentity(t *testing.T) {
 	expected.Device.OwnerName = "Office"
 	expected.Device.Hostname = "OFFICE-PC"
 	expected.Device.Fingerprint = fingerprint
+	expected.Device.PublicKey = publicKey
 	device, err := service.fetchDevice(context.Background(), net.ParseIP("192.168.1.44"), DefaultLANPort, &expected)
-	if err != nil || device.ID != "peer-1" || device.Address != "http://192.168.1.44:53843" {
+	if err != nil || device.ID != "peer-1" || device.Address != "https://192.168.1.44:53843" {
 		t.Fatalf("verified endpoint was rejected: device=%#v err=%v", device, err)
 	}
 	expected.Device.Fingerprint = "different"

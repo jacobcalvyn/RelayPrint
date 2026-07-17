@@ -10,3 +10,4 @@ Describe the user-visible behavior and why this change is needed.
 - [ ] Security and platform impact has been reviewed
 
 For network or printer changes, include the host/client validation table from `CONTRIBUTING.md` and distinguish physical testing from compile-only checks.
+Use [`docs/release-qualification.md`](../docs/release-qualification.md) for release-candidate coverage.

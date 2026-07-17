@@ -7,7 +7,7 @@ RelayPrint welcomes focused bug fixes, tests, documentation, and design proposal
 Requirements:
 
 - Node.js 22.12 or newer
-- Go 1.25 or newer
+- Go 1.25.12 or newer
 - macOS or Windows for real desktop and printer validation
 
 Install the exact JavaScript dependency set and run the complete local gate:
