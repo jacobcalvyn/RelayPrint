@@ -531,7 +531,7 @@ function ComputersView({ state, busy, runAction }: { state: AgentState; busy: bo
           }}
         >
           <div><strong>Network address</strong><small>Find this address in RelayPrint Settings on the other computer.</small></div>
-          <label><Network size={14} /><input value={manualAddress} onChange={(event) => setManualAddress(event.target.value)} placeholder="192.168.1.44" aria-label="Private LAN IP and port" /></label>
+          <label><Network size={14} /><input value={manualAddress} onChange={(event) => setManualAddress(event.target.value)} placeholder="192.168.1.44" aria-label="Private or IPv4 link-local address" /></label>
           <button className="secondary-button" disabled={busy || !manualAddress.trim()}><Plus size={14} /> Add</button>
         </form>
       </details>
@@ -545,13 +545,17 @@ function NetworkReadiness({ network, busy, runAction, compact = false }: { netwo
   const attention = network.access === "needs_attention";
   const checking = network.access === "checking";
   const hostingBlocked = network.hostAccess === "blocked" && network.clientAccess === "available";
-  const endpoint = network.addresses.length ? network.addresses.map((address) => `${address.includes(":") ? `[${address}]` : address}:${network.lanPort}`).join(" · ") : "No private LAN address";
+  const endpoint = network.listener === "missing"
+    ? `Hosting unavailable on port ${network.lanPort}`
+    : network.addresses.length
+      ? network.addresses.map((address) => `${address.includes(":") ? `[${address}]` : address}:${network.lanPort}`).join(" · ")
+      : "No private LAN address";
   const firewallLabel = network.firewall === "profile_mismatch" ? "Profile mismatch" : network.firewall;
   const readyTitle = hostingBlocked ? "Printer sharing is unavailable" : attention ? "Network access needs attention" : checking ? "Checking your network" : "Ready to find computers";
   const readyMessage = network.permission === "needs_attention" || network.permission === "missing"
     ? "Allow RelayPrint to access your local network, then check again."
     : hostingBlocked
-      ? "Open network settings to restore printer sharing."
+      ? network.message
       : attention
         ? "Check your network settings, then try again."
         : "RelayPrint can find other computers on this network.";

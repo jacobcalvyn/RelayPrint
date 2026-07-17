@@ -28,6 +28,15 @@ func TestLoopbackMonitorDoesNotExposeLANState(t *testing.T) {
 	}
 }
 
+func TestListenerFailureKeepsClientModeAvailable(t *testing.T) {
+	monitor := New(53843, "_relayprint._tcp", true)
+	monitor.MarkListenerUnavailable(errors.New("address already in use"))
+	status := monitor.Snapshot()
+	if status.Listener != "missing" || status.HostAccess != "blocked" || status.ClientAccess != "available" || status.LANPort != 53843 {
+		t.Fatalf("listener failure disabled or misreported client mode: %#v", status)
+	}
+}
+
 func TestDiscoveryDoesNotOverrideFirewallAttention(t *testing.T) {
 	monitor := New(53843, "_relayprint._tcp", true)
 	monitor.status.Access = "needs_attention"

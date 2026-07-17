@@ -14,6 +14,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -29,7 +30,7 @@ import (
 
 func main() {
 	localPort := flag.Int("local-port", 0, "loopback control port; zero selects an available port")
-	lanPort := flag.Int("lan-port", 53843, "preferred LAN service port; zero selects an available port")
+	lanPort := flag.Int("lan-port", discovery.DefaultLANPort, "LAN service port; zero selects an available development port")
 	dataDir := flag.String("data-dir", defaultDataDir(), "agent data directory")
 	logDir := flag.String("log-dir", "", "diagnostic log directory; defaults to <data-dir>/logs")
 	localNetworkDeclared := flag.Bool("local-network-permission-declared", false, "the desktop bundle declares local network access")
@@ -37,6 +38,7 @@ func main() {
 	devToken := flag.String("dev-token", "", "fixed local token for browser development only")
 	networkScopeFlag := flag.String("network-scope", "auto", "network exposure: auto, lan, or loopback")
 	flag.Parse()
+	fatalIf(validateLANPort(*lanPort))
 	networkScope, err := resolveNetworkScope(*networkScopeFlag, *demo, *devToken)
 	fatalIf(err)
 
@@ -122,24 +124,31 @@ func main() {
 	var network *networkdiag.Monitor
 	if networkScope == scopeLAN {
 		lanListener, err = listenLAN(*lanPort)
-		fatalIf(err)
-		network = networkdiag.New(lanListener.Addr().(*net.TCPAddr).Port, discovery.ServiceType, *localNetworkDeclared)
+		if err != nil {
+			network = networkdiag.New(*lanPort, discovery.ServiceType, *localNetworkDeclared)
+			network.MarkListenerUnavailable(err)
+			log.Printf("event=lan_listener_failed requested_port=%d error=%s mode=client_only", *lanPort, sanitizeLogValue(err.Error()))
+		} else {
+			network = networkdiag.New(lanListener.Addr().(*net.TCPAddr).Port, discovery.ServiceType, *localNetworkDeclared)
+		}
 	} else {
 		network = networkdiag.NewLoopback(discovery.ServiceType)
 	}
 	server, err := api.New(dataStore, system, self, refresh, filepath.Join(*dataDir, "spool"), *devToken != "", network)
 	fatalIf(err)
-	localHTTP := &http.Server{Handler: server.LocalHandler(token), ReadHeaderTimeout: 5 * time.Second}
+	localHTTP := newHTTPServer(server.LocalHandler(token))
 	go serve(localHTTP, localListener)
 	var lanHTTP *http.Server
 	actualLANPort := 0
 	if lanListener != nil {
-		lanHTTP = &http.Server{Handler: server.PublicHandler(), ReadHeaderTimeout: 5 * time.Second}
+		lanHTTP = newHTTPServer(server.PublicHandler())
 		go serve(lanHTTP, lanListener)
 		actualLANPort = lanListener.Addr().(*net.TCPAddr).Port
 		log.Printf("event=lan_listener_bound network=%s requested_port=%d actual_address=%s", lanListener.Addr().Network(), *lanPort, lanListener.Addr().String())
-	} else {
+	} else if networkScope == scopeLoopback {
 		log.Printf("event=lan_listener_disabled reason=loopback_scope")
+	} else {
+		log.Printf("event=lan_listener_disabled reason=bind_failed mode=client_only")
 	}
 	log.Printf("event=agent_listening local_port=%d lan_port=%d device_id=%s", localListener.Addr().(*net.TCPAddr).Port, actualLANPort, self.ID)
 
@@ -190,6 +199,17 @@ func main() {
 	}
 }
 
+func newHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       2 * time.Minute,
+		WriteTimeout:      2 * time.Minute,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 * 1024,
+	}
+}
+
 type networkScope string
 
 const (
@@ -220,12 +240,18 @@ func serve(server *http.Server, listener net.Listener) {
 }
 
 func listenLAN(preferredPort int) (net.Listener, error) {
-	listener, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", preferredPort))
-	if err == nil || preferredPort == 0 {
-		return listener, err
+	return listenLANWith(net.Listen, preferredPort)
+}
+
+func listenLANWith(listen func(string, string) (net.Listener, error), preferredPort int) (net.Listener, error) {
+	return listen("tcp", fmt.Sprintf("0.0.0.0:%d", preferredPort))
+}
+
+func validateLANPort(port int) error {
+	if port < 0 || port > 65535 {
+		return fmt.Errorf("invalid LAN port %d", port)
 	}
-	log.Printf("event=lan_port_fallback preferred_port=%d reason=unavailable", preferredPort)
-	return net.Listen("tcp", "0.0.0.0:0")
+	return nil
 }
 
 func monitorNetwork(ctx context.Context, monitor *networkdiag.Monitor) {
@@ -246,6 +272,10 @@ func fatalIf(err error) {
 	if err != nil {
 		log.Fatal(err)
 	}
+}
+
+func sanitizeLogValue(value string) string {
+	return strings.TrimSpace(strings.NewReplacer("\r", " ", "\n", " ").Replace(value))
 }
 
 func defaultDataDir() string {

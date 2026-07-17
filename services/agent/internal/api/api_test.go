@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -44,15 +45,57 @@ func TestSanitizeLogPathRedactsPrinterGrant(t *testing.T) {
 	}
 }
 
-func TestNormalizeManualAddressAllowsOnlyPrivateLiteralIPs(t *testing.T) {
+func TestNormalizeManualAddressAllowsOnlyLANLiteralIPs(t *testing.T) {
 	address, ip, err := normalizeManualAddress("192.168.1.44")
 	if err != nil || address != "http://192.168.1.44:53843" || ip != "192.168.1.44" {
 		t.Fatalf("private address was not normalized: address=%q ip=%q err=%v", address, ip, err)
 	}
-	for _, input := range []string{"8.8.8.8:53843", "127.0.0.1:53843", "https://192.168.1.44", "192.168.1.44:53843/path", "relayprint.local:53843"} {
+	address, ip, err = normalizeManualAddress("169.254.42.10")
+	if err != nil || address != "http://169.254.42.10:53843" || ip != "169.254.42.10" {
+		t.Fatalf("IPv4 link-local address was not normalized: address=%q ip=%q err=%v", address, ip, err)
+	}
+	for _, input := range []string{"8.8.8.8:53843", "127.0.0.1:53843", "169.254.169.254:53843", "192.168.1.44:80", "https://192.168.1.44", "192.168.1.44:53843/path", "relayprint.local:53843"} {
 		if _, _, err := normalizeManualAddress(input); err == nil {
 			t.Fatalf("unsafe manual address was accepted: %q", input)
 		}
+	}
+}
+
+func TestPairingRejectsPrinterCapabilityForAnotherHost(t *testing.T) {
+	server, dataStore, _, _ := setupServer(t)
+	publicKey, _, err := identity.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := model.Device{
+		ID: "host_remote", OwnerName: "Remote", Hostname: "REMOTE-PC", IP: "192.168.1.30", Address: "http://192.168.1.30:53843",
+		Fingerprint: identity.Fingerprint(publicKey), PublicKey: publicKey, Status: "online", Access: "discovered", LastSeen: time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := dataStore.UpsertDevice(host); err != nil {
+		t.Fatal(err)
+	}
+	response := pairingResponse{
+		Device: host, CatalogToken: "catalog-token",
+		Printers: []pairingPrinter{{Printer: model.Printer{ID: "printer_remote", DisplayName: "Office", Status: "ready"}, IPPURI: "ipp://192.168.1.99:53843/ipp/printer_remote/attacker-token"}},
+	}
+	server.remote = &http.Client{Transport: handlerTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(response)
+	})}}
+	request := httptest.NewRequest(http.MethodPost, "/v1/devices/host_remote/pair", strings.NewReader(`{"pin":"123456"}`))
+	request.Header.Set("Authorization", "Bearer local-test-token")
+	request.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	server.LocalHandler("local-test-token").ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusBadGateway {
+		t.Fatalf("cross-host printer capability was accepted: %d %s", recorder.Code, recorder.Body.String())
+	}
+	stored, err := dataStore.Device(host.ID)
+	if err != nil || stored.Access != "discovered" {
+		t.Fatalf("rejected pairing changed device trust: %#v %v", stored, err)
+	}
+	if _, err := dataStore.Printer("printer_remote"); err == nil {
+		t.Fatal("rejected printer capability was persisted")
 	}
 }
 
@@ -197,6 +240,67 @@ func TestPairingReturnsCapabilityURIAndRotatesPIN(t *testing.T) {
 	}
 	if server.selfSnapshot().PairingPIN == self.PairingPIN {
 		t.Fatal("pairing PIN was not rotated")
+	}
+}
+
+func TestPublicPairingRateLimitsRepeatedGuesses(t *testing.T) {
+	server, _, self, _ := setupServer(t)
+	publicKey, _, err := identity.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalidPIN := "000000"
+	if strings.ReplaceAll(self.PairingPIN, "-", "") == invalidPIN {
+		invalidPIN = "111111"
+	}
+	body := pairingRequest{PIN: invalidPIN, Device: model.Device{ID: "guessing_client", OwnerName: "Client", Hostname: "CLIENT", Fingerprint: identity.Fingerprint(publicKey), PublicKey: publicKey}}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 1; attempt <= 5; attempt++ {
+		request := httptest.NewRequest(http.MethodPost, "http://192.168.1.10:53843/v1/public/pair", bytes.NewReader(payload))
+		request.Header.Set("Content-Type", "application/json")
+		request.RemoteAddr = "192.168.1.77:51000"
+		recorder := httptest.NewRecorder()
+		server.PublicHandler().ServeHTTP(recorder, request)
+		want := http.StatusForbidden
+		if attempt == 5 {
+			want = http.StatusTooManyRequests
+		}
+		if recorder.Code != want {
+			t.Fatalf("attempt %d returned %d, want %d: %s", attempt, recorder.Code, want, recorder.Body.String())
+		}
+		if attempt == 5 && recorder.Header().Get("Retry-After") == "" {
+			t.Fatal("rate-limited response omitted Retry-After")
+		}
+	}
+}
+
+func TestLocalJobCreationRejectsFilesOutsideAgentSpool(t *testing.T) {
+	server, dataStore, self, _ := setupServer(t)
+	printer := model.Printer{ID: "printer_local_job", SystemName: "Canon", DisplayName: "Canon", Status: "ready"}
+	if err := dataStore.ReplaceLocalPrinters(self, []model.Printer{printer}); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "private.pdf")
+	if err := os.WriteFile(outside, []byte("private document"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(map[string]any{"printerId": printer.ID, "filePath": outside, "copies": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/v1/jobs", bytes.NewReader(payload))
+	request.Header.Set("Authorization", "Bearer local-test-token")
+	request.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	server.LocalHandler("local-test-token").ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("outside file was accepted: %d %s", recorder.Code, recorder.Body.String())
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("rejected outside file was changed: %v", err)
 	}
 }
 

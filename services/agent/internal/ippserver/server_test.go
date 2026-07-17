@@ -330,6 +330,31 @@ func TestRejectsInvalidGrant(t *testing.T) {
 	}
 }
 
+func TestRejectsOversizedIPPAttributeSection(t *testing.T) {
+	fixture := setupIPP(t)
+	request := goipp.NewRequest(goipp.DefaultVersion, goipp.OpGetPrinterAttributes, 72)
+	request.Operation.Add(goipp.MakeAttr("attributes-charset", goipp.TagCharset, goipp.String("utf-8")))
+	request.Operation.Add(goipp.MakeAttr("attributes-natural-language", goipp.TagLanguage, goipp.String("en")))
+	largeValue := strings.Repeat("a", 32000)
+	for index := 0; index < 34; index++ {
+		request.Operation.Add(goipp.MakeAttr("oversized", goipp.TagText, goipp.String(largeValue)))
+	}
+	payload, err := request.EncodeBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(payload) <= maxIPPAttributeSize {
+		t.Fatalf("test payload is only %d bytes", len(payload))
+	}
+	httpRequest := httptest.NewRequest(http.MethodPost, "/ipp/"+fixture.printer.ID+"/"+fixture.token, bytes.NewReader(payload))
+	httpRequest.Header.Set("Content-Type", goipp.ContentType)
+	recorder := httptest.NewRecorder()
+	fixture.handler.ServeHTTP(recorder, httpRequest)
+	if recorder.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized IPP attributes returned %d: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
 func TestDeviceCannotCancelAnotherDevicesJob(t *testing.T) {
 	fixture := setupIPP(t)
 	for _, device := range []model.Device{

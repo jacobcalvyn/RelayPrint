@@ -34,8 +34,8 @@ func (m *mockSystem) Cancel(systemName, nativeJobID string) error {
 }
 
 func TestRunTracksNativeJobUntilCompletion(t *testing.T) {
-	manager, dataStore, printer := setupManager(t)
-	filePath := filepath.Join(t.TempDir(), "document.pdf")
+	manager, dataStore, printer, spoolDir := setupManager(t)
+	filePath := filepath.Join(spoolDir, "document.pdf")
 	if err := os.WriteFile(filePath, []byte("test"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func TestRunTracksNativeJobUntilCompletion(t *testing.T) {
 }
 
 func TestCancelUsesNativePrinterQueue(t *testing.T) {
-	manager, dataStore, printer := setupManager(t)
+	manager, dataStore, printer, _ := setupManager(t)
 	job := model.Job{ID: "job_2", PrinterID: printer.ID, PrinterName: printer.DisplayName, OwnerDeviceID: "device_a", OwnerName: "A", DocumentName: "document.pdf", Status: "queued"}
 	if err := dataStore.CreateJob(job); err != nil {
 		t.Fatal(err)
@@ -80,7 +80,7 @@ func TestCancelUsesNativePrinterQueue(t *testing.T) {
 }
 
 func TestCancelFailureRestoresRetryableJobStatus(t *testing.T) {
-	manager, dataStore, printer := setupManager(t)
+	manager, dataStore, printer, _ := setupManager(t)
 	job := model.Job{ID: "job_3", PrinterID: printer.ID, PrinterName: printer.DisplayName, OwnerDeviceID: "device_a", OwnerName: "A", DocumentName: "document.pdf", Status: "queued"}
 	if err := dataStore.CreateJob(job); err != nil {
 		t.Fatal(err)
@@ -100,7 +100,40 @@ func TestCancelFailureRestoresRetryableJobStatus(t *testing.T) {
 	}
 }
 
-func setupManager(t *testing.T) (*Manager, *store.Store, model.Printer) {
+func TestCancelDoesNotDeleteFilesOutsideSpool(t *testing.T) {
+	manager, dataStore, printer, _ := setupManager(t)
+	outside := filepath.Join(t.TempDir(), "outside.pdf")
+	if err := os.WriteFile(outside, []byte("do not delete"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	job := model.Job{ID: "job_outside", PrinterID: printer.ID, PrinterName: printer.DisplayName, OwnerDeviceID: "device_a", OwnerName: "A", DocumentName: "outside.pdf", FilePath: outside, Status: "queued"}
+	if err := dataStore.CreateJob(job); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Cancel(job.ID, "device_a", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("queue cleanup deleted an unowned file: %v", err)
+	}
+}
+
+func TestResolveOwnedFileRejectsSymlinkEscape(t *testing.T) {
+	_, _, _, spoolDir := setupManager(t)
+	outside := filepath.Join(t.TempDir(), "outside.pdf")
+	if err := os.WriteFile(outside, []byte("private"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(spoolDir, "linked.pdf")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveOwnedFile(spoolDir, link); err == nil {
+		t.Fatal("spool symlink escaped the owned directory")
+	}
+}
+
+func setupManager(t *testing.T) (*Manager, *store.Store, model.Printer, string) {
 	t.Helper()
 	dataStore, err := store.Open(filepath.Join(t.TempDir(), "queue.db"))
 	if err != nil {
@@ -115,5 +148,9 @@ func setupManager(t *testing.T) (*Manager, *store.Store, model.Printer) {
 	if err := dataStore.ReplaceLocalPrinters(self, []model.Printer{printer}); err != nil {
 		t.Fatal(err)
 	}
-	return New(dataStore, &mockSystem{}), dataStore, printer
+	spoolDir := filepath.Join(t.TempDir(), "spool")
+	if err := os.MkdirAll(spoolDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return New(dataStore, &mockSystem{}, spoolDir), dataStore, printer, spoolDir
 }

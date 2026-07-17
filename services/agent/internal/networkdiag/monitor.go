@@ -26,6 +26,7 @@ type Monitor struct {
 	status             model.NetworkStatus
 	permissionDeclared bool
 	loopbackOnly       bool
+	listenerFailure    string
 	lastOutboundPeer   time.Time
 	lastInboundPeer    time.Time
 }
@@ -99,6 +100,13 @@ func (m *Monitor) Check(ctx context.Context) {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.listenerFailure != "" {
+		platform.listener = "missing"
+		if platform.detail != "" {
+			platform.detail += "; "
+		}
+		platform.detail += "LAN listener failed: " + m.listenerFailure
+	}
 	m.status.Addresses = addresses
 	m.status.Firewall = effectiveFirewallStatus(platform.firewall, platform.profile)
 	m.status.Listener = platform.listener
@@ -129,7 +137,11 @@ func (m *Monitor) Check(ctx context.Context) {
 		m.status.HostAccess = "blocked"
 		m.status.ClientAccess = "available"
 		m.setPermissionEvidence(probeErr, outboundConfirmed)
-		m.status.Message = "RelayPrint is running, but its LAN TCP listener is not reachable from the expected agent process."
+		if m.listenerFailure != "" {
+			m.status.Message = fmt.Sprintf("RelayPrint cannot share printers because LAN port %d is unavailable. Close the conflicting app, then restart RelayPrint.", m.status.LANPort)
+		} else {
+			m.status.Message = "RelayPrint is running, but its LAN TCP listener is not reachable from the expected agent process."
+		}
 	case platform.listener == "unknown" || (platform.firewall == "unknown" && platform.settingsAction):
 		m.status.Access = "needs_attention"
 		m.status.HostAccess = "unknown"
@@ -188,6 +200,23 @@ func (m *Monitor) Check(ctx context.Context) {
 		probeDetail = sanitizeLogValue(probeErr.Error())
 	}
 	log.Printf("event=network_check access=%s host_access=%s client_access=%s permission=%s discovery=%s listener=%s firewall=%s profile=%s addresses=%s probe_error=%s detail=%s", m.status.Access, m.status.HostAccess, m.status.ClientAccess, m.status.Permission, m.status.Discovery, m.status.Listener, m.status.Firewall, sanitizeLogValue(m.status.NetworkProfile), strings.Join(m.status.Addresses, ","), probeDetail, sanitizeLogValue(platform.detail))
+}
+
+// MarkListenerUnavailable records a host-only failure without disabling the
+// outbound discovery and client paths.
+func (m *Monitor) MarkListenerUnavailable(err error) {
+	if err == nil || m.loopbackOnly {
+		return
+	}
+	m.mu.Lock()
+	m.listenerFailure = err.Error()
+	m.status.Access = "needs_attention"
+	m.status.HostAccess = "blocked"
+	m.status.ClientAccess = "available"
+	m.status.Listener = "missing"
+	m.status.Message = fmt.Sprintf("RelayPrint cannot share printers because LAN port %d is unavailable. Close the conflicting app, then restart RelayPrint.", m.status.LANPort)
+	m.mu.Unlock()
+	log.Printf("event=lan_listener_unavailable port=%d error=%s", m.status.LANPort, sanitizeLogValue(err.Error()))
 }
 
 func (m *Monitor) MarkDiscoveryStarted(method string) {

@@ -21,5 +21,6 @@ describe("agent request policy", () => {
     expect(isAllowedAgentRequest({ path: "/v1/network/discover" })).toBe(false);
     expect(isAllowedAgentRequest({ path: "/v1/network/discover/extra", method: "POST" })).toBe(false);
     expect(isAllowedAgentRequest({ path: "https://example.com", method: "POST" })).toBe(false);
+    expect(isAllowedAgentRequest({ path: "/v1/jobs", method: "POST" })).toBe(false);
   });
 });

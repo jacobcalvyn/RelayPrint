@@ -15,7 +15,6 @@ const allowedRoutes: Array<{ method: string; pattern: RegExp }> = [
   { method: "POST", pattern: /^\/v1\/devices\/[a-zA-Z0-9_-]+\/access$/ },
   { method: "POST", pattern: /^\/v1\/devices\/[a-zA-Z0-9_-]+\/pair$/ },
   { method: "POST", pattern: /^\/v1\/devices\/[a-zA-Z0-9_-]+\/forget$/ },
-  { method: "POST", pattern: /^\/v1\/jobs$/ },
   { method: "POST", pattern: /^\/v1\/jobs\/[a-zA-Z0-9_-]+\/cancel$/ },
   { method: "POST", pattern: /^\/v1\/printers\/[a-zA-Z0-9_-]+\/jobs\/[a-zA-Z0-9_-]+\/cancel$/ },
   { method: "POST", pattern: /^\/v1\/settings\/owner$/ },

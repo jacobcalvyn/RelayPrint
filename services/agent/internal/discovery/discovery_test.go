@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -54,6 +55,15 @@ func TestDiscoveryPacketRequiresCompatibleIdentity(t *testing.T) {
 	payload, _ = json.Marshal(packet)
 	if _, err := parseDiscoveryPacket(payload); err == nil {
 		t.Fatal("incompatible discovery packet was accepted")
+	}
+}
+
+func TestClientOnlyDiscoveryDoesNotAdvertiseHosting(t *testing.T) {
+	if (&Service{lanPort: 0}).hostingEnabled() {
+		t.Fatal("client-only discovery advertised a host endpoint")
+	}
+	if !(&Service{lanPort: DefaultLANPort}).hostingEnabled() {
+		t.Fatal("bound LAN discovery did not advertise its host endpoint")
 	}
 }
 
@@ -153,5 +163,58 @@ func TestScanNowClearsDefaultPortVerificationCache(t *testing.T) {
 	}
 	if len(service.scanNow) != 1 {
 		t.Fatal("manual scan did not queue a subnet scan")
+	}
+}
+
+func TestVerificationCacheHasHardCapacity(t *testing.T) {
+	service := &Service{recent: make(map[string]time.Time)}
+	firstEndpoint := "192.168.1.20:10000"
+	for index := 0; index < verificationCacheLimit; index++ {
+		endpoint := net.JoinHostPort("192.168.1.20", strconv.Itoa(10000+index))
+		if !service.claimVerification(endpoint) {
+			t.Fatalf("new endpoint %q was unexpectedly skipped", endpoint)
+		}
+	}
+	for index := 0; index < 100; index++ {
+		endpoint := net.JoinHostPort("192.168.1.21", strconv.Itoa(20000+index))
+		if service.claimVerification(endpoint) {
+			t.Fatalf("cache pressure evicted a live cooldown for %q", endpoint)
+		}
+	}
+	if len(service.recent) != verificationCacheLimit {
+		t.Fatalf("verification cache grew to %d entries", len(service.recent))
+	}
+	if _, exists := service.recent[firstEndpoint]; !exists || service.claimVerification(firstEndpoint) {
+		t.Fatal("cache pressure removed the first live cooldown")
+	}
+}
+
+func TestVerificationCacheReclaimsExpiredEntries(t *testing.T) {
+	now := time.Date(2026, 7, 16, 12, 0, 0, 0, time.UTC)
+	service := &Service{recent: map[string]time.Time{
+		"192.168.1.20:53843": now.Add(-verificationTTL),
+	}}
+	if !service.claimVerificationAt("192.168.1.21:53843", now) {
+		t.Fatal("expired cooldown prevented a new verification")
+	}
+	if _, exists := service.recent["192.168.1.20:53843"]; exists {
+		t.Fatal("expired cooldown was not reclaimed")
+	}
+}
+
+func TestVerificationSchedulerDoesNotQueueWhenWorkersAreFull(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	service := &Service{
+		ctx:         ctx,
+		recent:      make(map[string]time.Time),
+		verifySlots: make(chan struct{}, 1),
+	}
+	service.verifySlots <- struct{}{}
+	if service.scheduleVerification(net.ParseIP("192.168.1.44"), DefaultLANPort, nil, "test") {
+		t.Fatal("verification was scheduled after the worker limit was reached")
+	}
+	if len(service.recent) != 0 {
+		t.Fatal("dropped verification polluted the recent endpoint cache")
 	}
 }

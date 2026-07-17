@@ -2,7 +2,9 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -88,6 +90,98 @@ func TestEnsureSelfIsDurable(t *testing.T) {
 	}
 }
 
+func TestPairingPINIsSingleUseAndRateLimited(t *testing.T) {
+	s := openTestStore(t)
+	self, err := s.EnsureSelf("Host", "HOST-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 7, 16, 12, 0, 0, 0, time.UTC)
+	invalidPIN := "000000"
+	if strings.ReplaceAll(self.PairingPIN, "-", "") == invalidPIN {
+		invalidPIN = "111111"
+	}
+	for attempt := 1; attempt < pairingSourceLimit; attempt++ {
+		if _, err := s.ConsumePairingPIN("192.168.1.22", invalidPIN, now); !errors.Is(err, ErrInvalidPairingPIN) {
+			t.Fatalf("attempt %d returned %v", attempt, err)
+		}
+	}
+	if _, err := s.ConsumePairingPIN("192.168.1.22", invalidPIN, now); !errors.Is(err, ErrPairingRateLimited) {
+		t.Fatalf("source was not rate limited: %v", err)
+	}
+	if _, err := s.ConsumePairingPIN("192.168.1.22", self.PairingPIN, now); !errors.Is(err, ErrPairingRateLimited) {
+		t.Fatalf("rate-limited source used the correct code: %v", err)
+	}
+	rotated, err := s.ConsumePairingPIN("192.168.1.23", self.PairingPIN, now)
+	if err != nil || rotated == "" || rotated == self.PairingPIN {
+		t.Fatalf("valid pairing code was not atomically rotated: pin=%q err=%v", rotated, err)
+	}
+	if _, err := s.ConsumePairingPIN("192.168.1.24", self.PairingPIN, now); !errors.Is(err, ErrInvalidPairingPIN) {
+		t.Fatalf("consumed pairing code was reused: %v", err)
+	}
+}
+
+func TestGlobalPairingLimitRequiresLocalRotation(t *testing.T) {
+	s := openTestStore(t)
+	self, err := s.EnsureSelf("Host", "HOST-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 7, 16, 12, 0, 0, 0, time.UTC)
+	invalidPIN := "000000"
+	if strings.ReplaceAll(self.PairingPIN, "-", "") == invalidPIN {
+		invalidPIN = "111111"
+	}
+	for source := 0; source < pairingGlobalLimit/pairingSourceLimit; source++ {
+		for attempt := 1; attempt <= pairingSourceLimit; attempt++ {
+			_, err := s.ConsumePairingPIN(fmt.Sprintf("192.168.1.%d", source+20), invalidPIN, now)
+			if attempt < pairingSourceLimit && !errors.Is(err, ErrInvalidPairingPIN) {
+				t.Fatalf("source %d attempt %d returned %v", source, attempt, err)
+			}
+			if attempt == pairingSourceLimit && !errors.Is(err, ErrPairingRateLimited) {
+				t.Fatalf("source %d was not rate limited: %v", source, err)
+			}
+		}
+	}
+	if _, err := s.ConsumePairingPIN("192.168.1.99", self.PairingPIN, now); !errors.Is(err, ErrPairingRateLimited) {
+		t.Fatalf("global limiter accepted a remote request: %v", err)
+	}
+	rotated, err := s.RotatePIN()
+	if err != nil || rotated == "" || rotated == self.PairingPIN {
+		t.Fatalf("local code rotation did not recover the global limiter: pin=%q err=%v", rotated, err)
+	}
+	if _, err := s.ConsumePairingPIN("192.168.1.99", rotated, now); err != nil {
+		t.Fatalf("new code was rejected after local recovery: %v", err)
+	}
+	var limiterRows int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM pairing_rate_limits`).Scan(&limiterRows); err != nil || limiterRows != 0 {
+		t.Fatalf("successful pairing kept limiter state: rows=%d err=%v", limiterRows, err)
+	}
+}
+
+func TestRotatePINClearsPairingRateLimits(t *testing.T) {
+	s := openTestStore(t)
+	self, err := s.EnsureSelf("Host", "HOST-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 7, 16, 12, 0, 0, 0, time.UTC)
+	invalidPIN := "000000"
+	if strings.ReplaceAll(self.PairingPIN, "-", "") == invalidPIN {
+		invalidPIN = "111111"
+	}
+	for attempt := 0; attempt < pairingSourceLimit; attempt++ {
+		_, _ = s.ConsumePairingPIN("192.168.1.22", invalidPIN, now)
+	}
+	rotated, err := s.RotatePIN()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ConsumePairingPIN("192.168.1.22", rotated, now); err != nil {
+		t.Fatalf("manual code rotation kept stale rate limits: %v", err)
+	}
+}
+
 func TestStateCollectionsAreNeverNull(t *testing.T) {
 	s := openTestStore(t)
 	self, err := s.EnsureSelf("Alex", "TEST-HOST-01")
@@ -158,6 +252,33 @@ func TestPrinterSharingAndPermissions(t *testing.T) {
 	}
 	if _, err := s.ValidatePrinterGrant(printer.ID, token); err == nil {
 		t.Fatal("unsharing a printer must revoke existing capability grants")
+	}
+}
+
+func TestRemotePrinterIdentityCannotMoveBetweenHosts(t *testing.T) {
+	s := openTestStore(t)
+	hostA := model.Device{ID: "host_a", OwnerName: "A", Hostname: "HOST-A", Access: "allowed", Status: "online", LastSeen: time.Now().UTC().Format(time.RFC3339)}
+	hostB := model.Device{ID: "host_b", OwnerName: "B", Hostname: "HOST-B", Access: "allowed", Status: "online", LastSeen: time.Now().UTC().Format(time.RFC3339)}
+	for _, device := range []model.Device{hostA, hostB} {
+		if err := s.UpsertDevice(device); err != nil {
+			t.Fatal(err)
+		}
+	}
+	printer := model.Printer{ID: "shared_printer", DisplayName: "Office", IPPURI: "ipp://192.168.1.20:53843/ipp/shared_printer/token-a", Status: "ready"}
+	if err := s.UpsertRemotePrinters(hostA, []model.Printer{printer}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPrinterSystemName(printer.ID, "RelayPrint_Office"); err != nil {
+		t.Fatal(err)
+	}
+	stolen := printer
+	stolen.IPPURI = "ipp://192.168.1.30:53843/ipp/shared_printer/token-b"
+	if err := s.UpsertRemotePrinters(hostB, []model.Printer{stolen}); !errors.Is(err, ErrPrinterIdentityConflict) {
+		t.Fatalf("second host reused a printer identity: %v", err)
+	}
+	stored, err := s.Printer(printer.ID)
+	if err != nil || stored.HostDeviceID != hostA.ID || stored.IPPURI != printer.IPPURI || stored.SystemName != "RelayPrint_Office" {
+		t.Fatalf("printer ownership changed after conflict: %#v %v", stored, err)
 	}
 }
 
@@ -253,6 +374,52 @@ func TestLegacyPendingDeviceMigratesToDiscovered(t *testing.T) {
 	}
 }
 
+func TestMigrationRevokesLegacyGrantForBlockedDevice(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "relayprint-legacy-grant.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	self, err := s.EnsureSelf("Host", "HOST-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	printer := model.Printer{ID: "legacy_printer", SystemName: "Canon", DisplayName: "Canon", Status: "ready"}
+	if err := s.ReplaceLocalPrinters(self, []model.Printer{printer}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPrinterShared(printer.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	device := model.Device{ID: "legacy_blocked", OwnerName: "Client", Hostname: "CLIENT", Status: "online", Access: "allowed", LastSeen: time.Now().UTC().Format(time.RFC3339)}
+	if err := s.UpsertDevice(device); err != nil {
+		t.Fatal(err)
+	}
+	token, err := s.EnsurePrinterGrant(printer.ID, device.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE devices SET access = 'blocked' WHERE id = ?`, device.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.ValidatePrinterGrant(printer.ID, token); err == nil {
+		t.Fatal("migration kept a blocked device grant active")
+	}
+	var revoked bool
+	if err := s.db.QueryRow(`SELECT revoked FROM printer_grants WHERE printer_id = ? AND device_id = ?`, printer.ID, device.ID).Scan(&revoked); err != nil || !revoked {
+		t.Fatalf("legacy grant was not revoked: revoked=%t err=%v", revoked, err)
+	}
+}
+
 func TestQueueLifecycle(t *testing.T) {
 	s := openTestStore(t)
 	self, err := s.EnsureSelf("Alex", "TEST-HOST-01")
@@ -328,6 +495,97 @@ func TestCreateJobLimitedEnforcesQuotaInsideTransaction(t *testing.T) {
 	second.ID = "job_2"
 	if err := s.CreateJobLimited(second, 1); !errors.Is(err, ErrActiveJobLimit) {
 		t.Fatalf("expected active job quota error, got %v", err)
+	}
+}
+
+func TestRevokedGrantCannotAdmitOrAttachDocument(t *testing.T) {
+	s := openTestStore(t)
+	self, err := s.EnsureSelf("Host", "HOST-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	printer := model.Printer{ID: "printer_authorized", SystemName: "Canon", DisplayName: "Canon", Status: "ready"}
+	if err := s.ReplaceLocalPrinters(self, []model.Printer{printer}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPrinterShared(printer.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	device := model.Device{ID: "device_authorized", OwnerName: "Client", Hostname: "CLIENT", Status: "online", Access: "discovered", LastSeen: time.Now().UTC().Format(time.RFC3339)}
+	if err := s.UpsertDevice(device); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteDevicePairing(device.ID); err != nil {
+		t.Fatal(err)
+	}
+	token, err := s.EnsurePrinterGrant(printer.ID, device.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := model.Job{ID: "held_authorized", PrinterID: printer.ID, PrinterName: printer.DisplayName, OwnerDeviceID: device.ID, OwnerName: device.OwnerName, DocumentName: "held.pdf", Status: "held"}
+	if err := s.CreateJobLimitedAuthorized(held, 10, token); err != nil {
+		t.Fatalf("active grant was rejected: %v", err)
+	}
+	if err := s.SetDeviceAccess(device.ID, "blocked"); err != nil {
+		t.Fatal(err)
+	}
+	queued := held
+	queued.ID = "queued_after_revoke"
+	queued.Status = "queued"
+	if err := s.CreateJobLimitedAuthorized(queued, 10, token); !errors.Is(err, ErrPrinterGrantInvalid) {
+		t.Fatalf("revoked grant admitted a job: %v", err)
+	}
+	if err := s.AttachJobDocumentAuthorized(held.ID, "/spool/document.pdf", printer.ID, device.ID, token); !errors.Is(err, ErrPrinterGrantInvalid) {
+		t.Fatalf("revoked grant attached a document: %v", err)
+	}
+}
+
+func TestBlockedDeviceCannotUseInconsistentActiveGrant(t *testing.T) {
+	s := openTestStore(t)
+	self, err := s.EnsureSelf("Host", "HOST-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	printer := model.Printer{ID: "printer_inconsistent", SystemName: "Canon", DisplayName: "Canon", Status: "ready"}
+	if err := s.ReplaceLocalPrinters(self, []model.Printer{printer}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPrinterShared(printer.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	device := model.Device{ID: "device_inconsistent", OwnerName: "Client", Hostname: "CLIENT", Status: "online", Access: "allowed", LastSeen: time.Now().UTC().Format(time.RFC3339)}
+	if err := s.UpsertDevice(device); err != nil {
+		t.Fatal(err)
+	}
+	token, err := s.EnsurePrinterGrant(printer.ID, device.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := model.Job{ID: "held_inconsistent", PrinterID: printer.ID, PrinterName: printer.DisplayName, OwnerDeviceID: device.ID, OwnerName: device.OwnerName, DocumentName: "held.pdf", Status: "held"}
+	if err := s.CreateJobLimitedAuthorized(held, 10, token); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE devices SET access = 'blocked' WHERE id = ?`, device.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ValidatePrinterGrant(printer.ID, token); err == nil {
+		t.Fatal("blocked device retained a directly validated grant")
+	}
+	queued := held
+	queued.ID = "queued_inconsistent"
+	queued.Status = "queued"
+	if err := s.CreateJobLimitedAuthorized(queued, 10, token); !errors.Is(err, ErrPrinterGrantInvalid) {
+		t.Fatalf("blocked device admitted a job through an active grant: %v", err)
+	}
+	if err := s.AttachJobDocumentAuthorized(held.ID, "/spool/document.pdf", printer.ID, device.ID, token); !errors.Is(err, ErrPrinterGrantInvalid) {
+		t.Fatalf("blocked device attached a document through an active grant: %v", err)
+	}
+	selfToken, err := s.EnsurePrinterGrant(printer.ID, self.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if validated, err := s.ValidatePrinterGrant(printer.ID, selfToken); err != nil || validated != self.ID {
+		t.Fatalf("host self-grant was rejected: device=%q err=%v", validated, err)
 	}
 }
 

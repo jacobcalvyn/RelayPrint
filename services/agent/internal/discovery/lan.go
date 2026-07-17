@@ -224,7 +224,9 @@ func (s *Service) startUDP(interfaces []lanInterface) error {
 	s.udp = &udpDiscovery{service: s, packet: packet, group: group, interfaces: interfaces}
 	s.methodStarted("udp-multicast")
 	go s.udp.readLoop()
-	go s.udp.announceLoop()
+	if s.hostingEnabled() {
+		go s.udp.announceLoop()
+	}
 	return nil
 }
 
@@ -330,10 +332,10 @@ func (u *udpDiscovery) readLoop() {
 			u.service.emit(device, "udp-multicast")
 			continue
 		}
-		if announcement.Type == "announce" {
-			go u.respond(&net.UDPAddr{IP: remote.IP, Port: DiscoveryPort})
+		if announcement.Type == "announce" && u.service.hostingEnabled() {
+			u.respond(&net.UDPAddr{IP: remote.IP, Port: DiscoveryPort})
 		}
-		go u.service.verifyAsync(remote.IP, announcement.Port, &announcement, "udp-multicast")
+		u.service.scheduleVerification(remote.IP, announcement.Port, &announcement, "udp-multicast")
 	}
 }
 
@@ -369,16 +371,24 @@ func deviceFromPacket(packet discoveryPacket, ip net.IP) model.Device {
 	}
 }
 
-func (s *Service) verifyAsync(ip net.IP, port int, expected *discoveryPacket, method string) {
-	endpoint := net.JoinHostPort(ip.String(), strconv.Itoa(port))
-	if !s.claimVerification(endpoint) {
-		return
-	}
+func (s *Service) scheduleVerification(ip net.IP, port int, expected *discoveryPacket, method string) bool {
 	select {
 	case s.verifySlots <- struct{}{}:
 	case <-s.ctx.Done():
-		return
+		return false
+	default:
+		return false
 	}
+	endpoint := net.JoinHostPort(ip.String(), strconv.Itoa(port))
+	if !s.claimVerification(endpoint) {
+		<-s.verifySlots
+		return false
+	}
+	go s.verify(ip, port, expected, method)
+	return true
+}
+
+func (s *Service) verify(ip net.IP, port int, expected *discoveryPacket, method string) {
 	defer func() { <-s.verifySlots }()
 	ctx, cancel := context.WithTimeout(s.ctx, 900*time.Millisecond)
 	defer cancel()

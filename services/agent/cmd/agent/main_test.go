@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"errors"
+	"net"
+	"net/http"
+	"testing"
+)
 
 func TestResolveNetworkScope(t *testing.T) {
 	tests := []struct {
@@ -32,5 +37,30 @@ func TestResolveNetworkScope(t *testing.T) {
 				t.Fatalf("resolve network scope: got=%q err=%v want=%q", got, err, test.want)
 			}
 		})
+	}
+}
+
+func TestHTTPServerHasFiniteResourceLimits(t *testing.T) {
+	server := newHTTPServer(http.NotFoundHandler())
+	if server.ReadHeaderTimeout <= 0 || server.ReadTimeout <= 0 || server.WriteTimeout <= 0 || server.IdleTimeout <= 0 {
+		t.Fatalf("HTTP server has an unbounded timeout: %#v", server)
+	}
+	if server.MaxHeaderBytes != 64*1024 {
+		t.Fatalf("unexpected header limit: %d", server.MaxHeaderBytes)
+	}
+}
+
+func TestListenLANDoesNotFallBackFromRequestedPort(t *testing.T) {
+	expectedErr := errors.New("address already in use")
+	calls := 0
+	listener, err := listenLANWith(func(network, address string) (net.Listener, error) {
+		calls++
+		if network != "tcp" || address != "0.0.0.0:53843" {
+			t.Fatalf("unexpected listen target: network=%q address=%q", network, address)
+		}
+		return nil, expectedErr
+	}, 53843)
+	if listener != nil || !errors.Is(err, expectedErr) || calls != 1 {
+		t.Fatalf("listener failure was not returned directly: listener=%v err=%v calls=%d", listener, err, calls)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"relayprint/services/agent/internal/model"
@@ -32,18 +33,48 @@ func (e *NativeCancelError) Error() string {
 func (e *NativeCancelError) Unwrap() error { return e.Err }
 
 type Manager struct {
-	store  *store.Store
-	system platform.System
+	store    *store.Store
+	system   platform.System
+	spoolDir string
 }
 
-func New(dataStore *store.Store, system platform.System) *Manager {
-	return &Manager{store: dataStore, system: system}
+func New(dataStore *store.Store, system platform.System, spoolDir string) *Manager {
+	return &Manager{store: dataStore, system: system, spoolDir: spoolDir}
+}
+
+// ResolveOwnedFile returns the canonical path only when it is a regular file
+// beneath RelayPrint's private spool directory.
+func ResolveOwnedFile(spoolDir, candidate string) (string, error) {
+	root, err := filepath.EvalSymlinks(spoolDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve spool directory: %w", err)
+	}
+	path, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", fmt.Errorf("resolve spool file: %w", err)
+	}
+	relative, err := filepath.Rel(root, path)
+	if err != nil || relative == ".." || filepath.IsAbs(relative) || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return "", errors.New("print file is outside the RelayPrint spool directory")
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", errors.New("print file is not a regular spool file")
+	}
+	return path, nil
+}
+
+func (m *Manager) cleanup(filePath string) {
+	owned, err := ResolveOwnedFile(m.spoolDir, filePath)
+	if err == nil {
+		_ = os.Remove(owned)
+	}
 }
 
 func (m *Manager) Run(jobID string, printer model.Printer, filePath string, copies int) {
 	job, err := m.store.Job(jobID)
 	if err != nil || isCancellationStatus(job.Status) {
-		_ = os.Remove(filePath)
+		m.cleanup(filePath)
 		return
 	}
 
@@ -60,13 +91,13 @@ func (m *Manager) Run(jobID string, printer model.Printer, filePath string, copi
 			_, _ = m.store.UpdateJobStatusIfCurrent(jobID, current.Status, "failed", err.Error())
 			log.Printf("event=job_failed job_id=%s printer_id=%s reason=system_print_error duration_ms=%d", jobID, printer.ID, time.Since(started).Milliseconds())
 		}
-		_ = os.Remove(filePath)
+		m.cleanup(filePath)
 		return
 	}
 
 	job, err = m.store.Job(jobID)
 	if err != nil {
-		_ = os.Remove(filePath)
+		m.cleanup(filePath)
 		return
 	}
 	if isCancellationStatus(job.Status) {
@@ -76,12 +107,12 @@ func (m *Manager) Run(jobID string, printer model.Printer, filePath string, copi
 		if job.Status == "cancelling" {
 			_, _ = m.store.UpdateJobStatusIfCurrent(jobID, "cancelling", "cancelled", "")
 		}
-		_ = os.Remove(filePath)
+		m.cleanup(filePath)
 		return
 	}
 	if nativeJobID == "" {
 		_, _ = m.store.UpdateJobStatusIfCurrent(jobID, job.Status, "failed", "native spooler job was not detected")
-		_ = os.Remove(filePath)
+		m.cleanup(filePath)
 		log.Printf("event=job_failed job_id=%s printer_id=%s reason=native_job_missing duration_ms=%d", jobID, printer.ID, time.Since(started).Milliseconds())
 		return
 	}
@@ -94,7 +125,7 @@ func (m *Manager) Run(jobID string, printer model.Printer, filePath string, copi
 				_, _ = m.store.UpdateJobStatusIfCurrent(jobID, "cancelling", "cancelled", "")
 			}
 		}
-		_ = os.Remove(filePath)
+		m.cleanup(filePath)
 		return
 	}
 	log.Printf("event=native_job_detected job_id=%s printer_id=%s native_job_id=%s duration_ms=%d", jobID, printer.ID, nativeJobID, time.Since(started).Milliseconds())
@@ -105,7 +136,7 @@ func (m *Manager) Run(jobID string, printer model.Printer, filePath string, copi
 	for {
 		current, err := m.store.Job(jobID)
 		if err != nil || current.Status == "cancelled" {
-			_ = os.Remove(filePath)
+			m.cleanup(filePath)
 			return
 		}
 		if current.Status == "cancelling" {
@@ -116,7 +147,7 @@ func (m *Manager) Run(jobID string, printer model.Printer, filePath string, copi
 		if statusErr == nil && !state.Active {
 			changed, _ := m.store.UpdateJobStatusIfCurrent(jobID, current.Status, "completed", "")
 			if changed {
-				_ = os.Remove(filePath)
+				m.cleanup(filePath)
 				log.Printf("event=job_completed job_id=%s printer_id=%s native_job_id=%s duration_ms=%d", jobID, printer.ID, nativeJobID, time.Since(started).Milliseconds())
 				return
 			}
@@ -132,7 +163,7 @@ func (m *Manager) Run(jobID string, printer model.Printer, filePath string, copi
 		if time.Now().After(deadline) {
 			changed, _ := m.store.UpdateJobStatusIfCurrent(jobID, current.Status, "unknown", "native spooler status timed out")
 			if changed {
-				_ = os.Remove(filePath)
+				m.cleanup(filePath)
 				log.Printf("event=job_status_unknown job_id=%s printer_id=%s native_job_id=%s", jobID, printer.ID, nativeJobID)
 				return
 			}
@@ -191,7 +222,7 @@ func (m *Manager) Cancel(jobID, ownerDeviceID string, admin bool) error {
 			return errors.New("print job cancellation state changed unexpectedly")
 		}
 		if job.FilePath != "" {
-			_ = os.Remove(job.FilePath)
+			m.cleanup(job.FilePath)
 		}
 		log.Printf("event=job_cancelled job_id=%s printer_id=%s", job.ID, job.PrinterID)
 		return nil

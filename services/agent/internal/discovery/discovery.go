@@ -18,12 +18,13 @@ import (
 )
 
 const (
-	ServiceType       = "_relayprint._tcp"
-	DefaultLANPort    = 53843
-	DiscoveryPort     = 53844
-	ProtocolVersion   = 2
-	verificationTTL   = 45 * time.Second
-	verificationLimit = 24
+	ServiceType            = "_relayprint._tcp"
+	DefaultLANPort         = 53843
+	DiscoveryPort          = 53844
+	ProtocolVersion        = 2
+	verificationTTL        = 45 * time.Second
+	verificationLimit      = 24
+	verificationCacheLimit = 1024
 )
 
 var errBrowseChannelClosed = errors.New("mDNS browse channel closed")
@@ -108,20 +109,30 @@ func Start(parent context.Context, self model.SelfDevice, port int, onDevice fun
 }
 
 func (s *Service) startMDNS() error {
-	txt := []string{
-		"id=" + s.self.ID,
-		"owner=" + s.self.OwnerName,
-		"host=" + s.self.Hostname,
-		"fp=" + s.self.Fingerprint,
-		"v=" + strconv.Itoa(ProtocolVersion),
+	var advertiseErr error
+	if s.hostingEnabled() {
+		txt := []string{
+			"id=" + s.self.ID,
+			"owner=" + s.self.OwnerName,
+			"host=" + s.self.Hostname,
+			"fp=" + s.self.Fingerprint,
+			"v=" + strconv.Itoa(ProtocolVersion),
+		}
+		server, err := zeroconf.Register(s.self.OwnerName+" — "+s.self.Hostname, ServiceType, "local.", s.lanPort, txt, nil)
+		if err != nil {
+			advertiseErr = fmt.Errorf("advertise RelayPrint: %w", err)
+		} else {
+			s.server = server
+		}
 	}
-	server, err := zeroconf.Register(s.self.OwnerName+" — "+s.self.Hostname, ServiceType, "local.", s.lanPort, txt, nil)
-	if err != nil {
-		return fmt.Errorf("advertise RelayPrint: %w", err)
-	}
-	s.server = server
+	// Browsing remains useful in client-only mode when the fixed host port is
+	// unavailable. It never requires this device to advertise an endpoint.
 	go s.browseMDNS()
-	return nil
+	return advertiseErr
+}
+
+func (s *Service) hostingEnabled() bool {
+	return s.lanPort > 0
 }
 
 func (s *Service) Close() {
@@ -136,7 +147,7 @@ func (s *Service) Close() {
 
 func (s *Service) ScanNow() {
 	s.clearVerificationPort(DefaultLANPort)
-	if s.udp != nil {
+	if s.udp != nil && s.hostingEnabled() {
 		go s.udp.announce("announce")
 	}
 	select {
@@ -194,7 +205,7 @@ func (s *Service) browseMDNS() {
 				}
 				device := entryToDevice(entry)
 				if ip := net.ParseIP(device.IP); device.ID != "" && ip != nil {
-					s.verifyAsync(ip, entry.Port, nil, "mdns")
+					s.scheduleVerification(ip, entry.Port, nil, "mdns")
 				}
 			}
 		}
@@ -254,18 +265,24 @@ func (s *Service) hasHealthyMethod() bool {
 }
 
 func (s *Service) claimVerification(endpoint string) bool {
-	now := time.Now()
+	return s.claimVerificationAt(endpoint, time.Now())
+}
+
+func (s *Service) claimVerificationAt(endpoint string, now time.Time) bool {
 	s.recentMu.Lock()
 	defer s.recentMu.Unlock()
-	if last, exists := s.recent[endpoint]; exists && now.Sub(last) < verificationTTL {
-		return false
-	}
-	s.recent[endpoint] = now
 	for key, last := range s.recent {
-		if now.Sub(last) > 5*verificationTTL {
+		if now.Sub(last) >= verificationTTL {
 			delete(s.recent, key)
 		}
 	}
+	if _, exists := s.recent[endpoint]; exists {
+		return false
+	}
+	if len(s.recent) >= verificationCacheLimit {
+		return false
+	}
+	s.recent[endpoint] = now
 	return true
 }
 

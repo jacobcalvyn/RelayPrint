@@ -1,6 +1,7 @@
 package store
 
 import (
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -21,11 +22,21 @@ type Store struct {
 	db *sql.DB
 }
 
-var ErrActiveJobLimit = errors.New("active job limit reached")
+var (
+	ErrActiveJobLimit          = errors.New("active job limit reached")
+	ErrInvalidPairingPIN       = errors.New("invalid or expired pairing code")
+	ErrPairingRateLimited      = errors.New("pairing attempts are temporarily rate limited")
+	ErrPrinterIdentityConflict = errors.New("printer identity belongs to another host")
+	ErrPrinterGrantInvalid     = errors.New("invalid or revoked printer grant")
+)
 
 const (
 	deviceOnlineTTL          = 3 * time.Minute
 	staleDiscoveredRetention = 24 * time.Hour
+	pairingAttemptWindow     = 10 * time.Minute
+	pairingBlockDuration     = 10 * time.Minute
+	pairingSourceLimit       = 5
+	pairingGlobalLimit       = 25
 )
 
 func Open(path string) (*Store, error) {
@@ -114,6 +125,12 @@ CREATE TABLE IF NOT EXISTS printer_grants (
   created_at TEXT NOT NULL,
   PRIMARY KEY(printer_id, device_id)
 );
+CREATE TABLE IF NOT EXISTS pairing_rate_limits (
+  scope TEXT PRIMARY KEY,
+  window_start INTEGER NOT NULL,
+  failures INTEGER NOT NULL,
+  blocked_until INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_jobs_printer_status ON jobs(printer_id, status, submitted_at);
 `
 	if _, err := s.db.Exec(schema); err != nil {
@@ -135,6 +152,11 @@ CREATE INDEX IF NOT EXISTS idx_jobs_printer_status ON jobs(printer_id, status, s
 	// Discovery is not an incoming pairing request. Versions before 0.1.6
 	// stored both concepts as "pending", which made the UI offer false approval.
 	if _, err := s.db.Exec(`UPDATE devices SET access = 'discovered' WHERE access = 'pending'`); err != nil {
+		return err
+	}
+	// Older builds could leave a live capability behind when a paired device
+	// was blocked. Reconcile that inconsistent state before serving requests.
+	if _, err := s.db.Exec(`UPDATE printer_grants SET revoked = 1 WHERE revoked = 0 AND device_id IN (SELECT id FROM devices WHERE access = 'blocked')`); err != nil {
 		return err
 	}
 	return nil
@@ -209,7 +231,107 @@ func (s *Store) RotatePIN() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return pin, s.setSetting("pairing_pin", pin)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT INTO settings(key, value) VALUES('pairing_pin', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, pin); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(`DELETE FROM pairing_rate_limits`); err != nil {
+		return "", err
+	}
+	return pin, tx.Commit()
+}
+
+// ConsumePairingPIN verifies and rotates the pairing code in one transaction.
+// Failed attempts are durably limited per source and across all sources.
+func (s *Store) ConsumePairingPIN(source, provided string, now time.Time) (string, error) {
+	source = strings.TrimSpace(source)
+	if source == "" {
+		source = "unknown"
+	}
+	now = now.UTC()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+
+	type limitState struct {
+		scope        string
+		windowStart  int64
+		failures     int
+		blockedUntil int64
+		limit        int
+	}
+	states := []limitState{
+		{scope: "source:" + source, limit: pairingSourceLimit},
+		{scope: "global", limit: pairingGlobalLimit},
+	}
+	rateLimited := false
+	for index := range states {
+		state := &states[index]
+		err := tx.QueryRow(`SELECT window_start, failures, blocked_until FROM pairing_rate_limits WHERE scope = ?`, state.scope).Scan(&state.windowStart, &state.failures, &state.blockedUntil)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+		if errors.Is(err, sql.ErrNoRows) || now.Unix()-state.windowStart >= int64(pairingAttemptWindow/time.Second) {
+			state.windowStart = now.Unix()
+			state.failures = 0
+			if state.blockedUntil <= now.Unix() {
+				state.blockedUntil = 0
+			}
+		}
+		if state.blockedUntil > now.Unix() {
+			rateLimited = true
+		}
+	}
+
+	var expected string
+	if err := tx.QueryRow(`SELECT value FROM settings WHERE key = 'pairing_pin'`).Scan(&expected); err != nil {
+		return "", err
+	}
+	provided = strings.ReplaceAll(strings.TrimSpace(provided), "-", "")
+	expected = strings.ReplaceAll(expected, "-", "")
+	valid := len(provided) == len(expected) && subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
+	if rateLimited {
+		return "", ErrPairingRateLimited
+	}
+	if !valid {
+		blocked := false
+		for index := range states {
+			state := &states[index]
+			state.failures++
+			if state.failures >= state.limit {
+				state.blockedUntil = now.Add(pairingBlockDuration).Unix()
+				blocked = true
+			}
+			if _, err := tx.Exec(`INSERT INTO pairing_rate_limits(scope, window_start, failures, blocked_until) VALUES(?, ?, ?, ?) ON CONFLICT(scope) DO UPDATE SET window_start = excluded.window_start, failures = excluded.failures, blocked_until = excluded.blocked_until`, state.scope, state.windowStart, state.failures, state.blockedUntil); err != nil {
+				return "", err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return "", err
+		}
+		if blocked {
+			return "", ErrPairingRateLimited
+		}
+		return "", ErrInvalidPairingPIN
+	}
+
+	newPIN, err := identity.PairingPIN()
+	if err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(`UPDATE settings SET value = ? WHERE key = 'pairing_pin'`, newPIN); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(`DELETE FROM pairing_rate_limits`); err != nil {
+		return "", err
+	}
+	return newPIN, tx.Commit()
 }
 
 func (s *Store) setting(key string) (string, error) {
@@ -338,13 +460,20 @@ func (s *Store) UpsertRemotePrinters(device model.Device, printers []model.Print
 			continue
 		}
 		printerIDs = append(printerIDs, printer.ID)
+		var existingSource, existingHost string
+		err := tx.QueryRow(`SELECT source, host_device_id FROM printers WHERE id = ?`, printer.ID).Scan(&existingSource, &existingHost)
+		if err == nil && (existingSource != "remote" || existingHost != device.ID) {
+			return ErrPrinterIdentityConflict
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
 		caps, _ := json.Marshal(printer.Capabilities)
 		_, err = tx.Exec(`
 INSERT INTO printers(id, system_name, display_name, host_device_id, host_name, owner_name, address, ipp_uri, source, status, shared, is_default, capabilities, updated_at)
 VALUES(?, '', ?, ?, ?, ?, ?, ?, 'remote', ?, 1, 0, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
   display_name = excluded.display_name,
-  host_device_id = excluded.host_device_id,
   host_name = excluded.host_name,
   owner_name = excluded.owner_name,
   address = excluded.address,
@@ -352,7 +481,8 @@ ON CONFLICT(id) DO UPDATE SET
   status = excluded.status,
   shared = 1,
   capabilities = excluded.capabilities,
-  updated_at = excluded.updated_at`,
+  updated_at = excluded.updated_at
+WHERE printers.source = 'remote' AND printers.host_device_id = excluded.host_device_id`,
 			printer.ID, printer.DisplayName, device.ID, device.Hostname, device.OwnerName, device.IP, printer.IPPURI,
 			printer.Status, string(caps), now)
 		if err != nil {
@@ -444,8 +574,13 @@ func (s *Store) SetDeviceAccess(id, access string) error {
 	if access != "allowed" && access != "blocked" {
 		return errors.New("invalid device access")
 	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	var current string
-	if err := s.db.QueryRow(`SELECT access FROM devices WHERE id = ?`, id).Scan(&current); err != nil {
+	if err := tx.QueryRow(`SELECT access FROM devices WHERE id = ?`, id).Scan(&current); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return errors.New("device not found")
 		}
@@ -460,7 +595,7 @@ func (s *Store) SetDeviceAccess(id, access string) error {
 	if access == "blocked" && current != "allowed" {
 		return errors.New("only an allowed paired device can be blocked")
 	}
-	result, err := s.db.Exec(`UPDATE devices SET access = ? WHERE id = ?`, access, id)
+	result, err := tx.Exec(`UPDATE devices SET access = ? WHERE id = ?`, access, id)
 	if err != nil {
 		return err
 	}
@@ -469,7 +604,11 @@ func (s *Store) SetDeviceAccess(id, access string) error {
 		return errors.New("device not found")
 	}
 	if access == "blocked" {
-		_, err = s.db.Exec(`UPDATE printer_grants SET revoked = 1 WHERE device_id = ?`, id)
+		if _, err = tx.Exec(`UPDATE printer_grants SET revoked = 1 WHERE device_id = ?`, id); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	if access == "allowed" {
@@ -585,7 +724,14 @@ func (s *Store) EnsurePrinterGrant(printerID, deviceID string) (string, error) {
 
 func (s *Store) ValidatePrinterGrant(printerID, token string) (string, error) {
 	var deviceID string
-	err := s.db.QueryRow(`SELECT device_id FROM printer_grants WHERE printer_id = ? AND token = ? AND revoked = 0`, printerID, token).Scan(&deviceID)
+	err := s.db.QueryRow(`
+SELECT g.device_id
+FROM printer_grants g
+JOIN printers p ON p.id = g.printer_id
+LEFT JOIN devices d ON d.id = g.device_id
+WHERE g.printer_id = ? AND g.token = ? AND g.revoked = 0
+  AND p.source = 'local' AND p.shared = 1
+  AND (g.device_id = p.host_device_id OR d.access = 'allowed')`, printerID, token).Scan(&deviceID)
 	return deviceID, err
 }
 
@@ -678,14 +824,18 @@ func (s *Store) GrantSharedPrinters(deviceID string) error {
 }
 
 func (s *Store) CreateJob(job model.Job) error {
-	return s.createJob(job, 0)
+	return s.createJob(job, 0, "", false)
 }
 
 func (s *Store) CreateJobLimited(job model.Job, maxActive int) error {
-	return s.createJob(job, maxActive)
+	return s.createJob(job, maxActive, "", false)
 }
 
-func (s *Store) createJob(job model.Job, maxActive int) error {
+func (s *Store) CreateJobLimitedAuthorized(job model.Job, maxActive int, token string) error {
+	return s.createJob(job, maxActive, token, true)
+}
+
+func (s *Store) createJob(job model.Job, maxActive int, token string, authorized bool) error {
 	if job.ID == "" {
 		id, err := identity.RandomID("job")
 		if err != nil {
@@ -707,6 +857,11 @@ func (s *Store) createJob(job model.Job, maxActive int) error {
 		return err
 	}
 	defer tx.Rollback()
+	if authorized {
+		if err := validatePrinterGrantTx(tx, job.PrinterID, job.OwnerDeviceID, token); err != nil {
+			return err
+		}
+	}
 	if maxActive > 0 {
 		var active int
 		if err := tx.QueryRow(`SELECT COUNT(*) FROM jobs WHERE printer_id = ? AND owner_device_id = ? AND status IN ('held', 'queued', 'printing', 'stopped', 'cancelling')`, job.PrinterID, job.OwnerDeviceID).Scan(&active); err != nil {
@@ -844,6 +999,45 @@ func (s *Store) AttachJobDocument(id, filePath string) error {
 	count, _ := result.RowsAffected()
 	if count == 0 {
 		return errors.New("job does not accept another document")
+	}
+	return nil
+}
+
+func (s *Store) AttachJobDocumentAuthorized(id, filePath, printerID, deviceID, token string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := validatePrinterGrantTx(tx, printerID, deviceID, token); err != nil {
+		return err
+	}
+	result, err := tx.Exec(`UPDATE jobs SET file_path = ?, status = 'queued', updated_at = ? WHERE id = ? AND printer_id = ? AND owner_device_id = ? AND file_path = '' AND status = 'held'`, filePath, time.Now().UTC().Format(time.RFC3339), id, printerID, deviceID)
+	if err != nil {
+		return err
+	}
+	count, _ := result.RowsAffected()
+	if count == 0 {
+		return errors.New("job does not accept another document")
+	}
+	return tx.Commit()
+}
+
+func validatePrinterGrantTx(tx *sql.Tx, printerID, deviceID, token string) error {
+	var valid int
+	err := tx.QueryRow(`
+SELECT COUNT(*)
+FROM printer_grants g
+JOIN printers p ON p.id = g.printer_id
+LEFT JOIN devices d ON d.id = g.device_id
+WHERE g.printer_id = ? AND g.device_id = ? AND g.token = ? AND g.revoked = 0
+  AND p.source = 'local' AND p.shared = 1
+  AND (g.device_id = p.host_device_id OR d.access = 'allowed')`, printerID, deviceID, token).Scan(&valid)
+	if err != nil {
+		return err
+	}
+	if valid != 1 {
+		return ErrPrinterGrantInvalid
 	}
 	return nil
 }

@@ -27,6 +27,8 @@ import (
 const maxDocumentSize = 100 * 1024 * 1024
 const maxSpoolSize = 512 * 1024 * 1024
 const maxActiveJobsPerDevice = 10
+const maxIPPAttributeSize = 1 * 1024 * 1024
+const maxIPPRequestSize = maxIPPAttributeSize + maxDocumentSize + 1
 
 type Server struct {
 	store    *store.Store
@@ -42,7 +44,7 @@ func New(dataStore *store.Store, system platform.System, self model.SelfDevice, 
 	if err := os.MkdirAll(spoolDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create IPP spool directory: %w", err)
 	}
-	return &Server{store: dataStore, system: system, self: self, spoolDir: spoolDir, started: time.Now(), queue: printqueue.New(dataStore, system)}, nil
+	return &Server{store: dataStore, system: system, self: self, spoolDir: spoolDir, started: time.Now(), queue: printqueue.New(dataStore, system, spoolDir)}, nil
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -55,6 +57,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Content-Type must be application/ipp", http.StatusUnsupportedMediaType)
 		return
 	}
+	if r.ContentLength > maxIPPRequestSize {
+		http.Error(w, "IPP request is too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxIPPRequestSize)
 	printerID := r.PathValue("printerID")
 	token := r.PathValue("token")
 	deviceID, err := s.store.ValidatePrinterGrant(printerID, token)
@@ -70,7 +77,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	request := &goipp.Message{}
-	if err := request.Decode(r.Body); err != nil {
+	attributes := &io.LimitedReader{R: r.Body, N: maxIPPAttributeSize + 1}
+	decodeErr := request.Decode(attributes)
+	if attributes.N == 0 {
+		log.Printf("event=ipp_rejected printer_id=%s device_id=%s reason=attributes_too_large", printerID, deviceID)
+		http.Error(w, "IPP attributes are too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if decodeErr != nil {
 		log.Printf("event=ipp_rejected printer_id=%s device_id=%s reason=invalid_request", printerID, deviceID)
 		http.Error(w, "invalid IPP request", http.StatusBadRequest)
 		return
@@ -92,11 +106,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case goipp.OpValidateJob:
 		response = s.validateJob(request, printer)
 	case goipp.OpPrintJob:
-		response = s.printJob(request, r.Body, printer, deviceID, printerURI)
+		response = s.printJob(request, r.Body, printer, deviceID, token, printerURI)
 	case goipp.OpCreateJob:
-		response = s.createJob(request, printer, deviceID, printerURI)
+		response = s.createJob(request, printer, deviceID, token, printerURI)
 	case goipp.OpSendDocument:
-		response = s.sendDocument(request, r.Body, printer, deviceID, printerURI)
+		response = s.sendDocument(request, r.Body, printer, deviceID, token, printerURI)
 	case goipp.OpGetJobs:
 		response = s.getJobs(request, printer, deviceID, printerURI)
 	case goipp.OpGetJobAttributes:
@@ -307,7 +321,7 @@ func (s *Server) validateJob(request *goipp.Message, printer model.Printer) *goi
 	return baseResponse(request, goipp.StatusOk, "successful-ok")
 }
 
-func (s *Server) createJob(request *goipp.Message, printer model.Printer, deviceID, printerURI string) *goipp.Message {
+func (s *Server) createJob(request *goipp.Message, printer model.Printer, deviceID, token, printerURI string) *goipp.Message {
 	copies := attrInteger(request.Job, "copies", 1)
 	if copies < 1 || copies > maxSupportedCopies() {
 		return baseResponse(request, goipp.StatusErrorAttributesOrValues, "copy count is not supported by the host")
@@ -326,9 +340,12 @@ func (s *Server) createJob(request *goipp.Message, printer model.Printer, device
 		OwnerDeviceID: deviceID, OwnerName: owner, DocumentName: name,
 		Status: "held", Copies: copies,
 	}
-	if err := s.store.CreateJobLimited(job, maxActiveJobsPerDevice); err != nil {
+	if err := s.store.CreateJobLimitedAuthorized(job, maxActiveJobsPerDevice, token); err != nil {
 		if errors.Is(err, store.ErrActiveJobLimit) {
 			return baseResponse(request, goipp.StatusErrorBusy, "active job limit reached for this device")
+		}
+		if errors.Is(err, store.ErrPrinterGrantInvalid) {
+			return baseResponse(request, goipp.StatusErrorForbidden, "printer grant was revoked before job admission")
 		}
 		return baseResponse(request, goipp.StatusErrorInternal, "cannot create print job")
 	}
@@ -346,7 +363,7 @@ func (s *Server) createJob(request *goipp.Message, printer model.Printer, device
 	return response
 }
 
-func (s *Server) sendDocument(request *goipp.Message, document io.Reader, printer model.Printer, deviceID, printerURI string) *goipp.Message {
+func (s *Server) sendDocument(request *goipp.Message, document io.Reader, printer model.Printer, deviceID, token, printerURI string) *goipp.Message {
 	jobID := attrInteger(request.Operation, "job-id", 0)
 	job, err := s.store.JobByIPPID(jobID)
 	if err != nil || job.PrinterID != printer.ID {
@@ -366,8 +383,11 @@ func (s *Server) sendDocument(request *goipp.Message, document io.Reader, printe
 	if response != nil {
 		return response
 	}
-	if err := s.store.AttachJobDocument(job.ID, filePath); err != nil {
+	if err := s.store.AttachJobDocumentAuthorized(job.ID, filePath, printer.ID, deviceID, token); err != nil {
 		_ = os.Remove(filePath)
+		if errors.Is(err, store.ErrPrinterGrantInvalid) {
+			return baseResponse(request, goipp.StatusErrorForbidden, "printer grant was revoked before document admission")
+		}
 		return baseResponse(request, goipp.StatusErrorNotPossible, err.Error())
 	}
 	log.Printf("event=ipp_document_attached job_id=%s printer_id=%s device_id=%s", job.ID, printer.ID, deviceID)
@@ -375,7 +395,7 @@ func (s *Server) sendDocument(request *goipp.Message, document io.Reader, printe
 	return baseResponse(request, goipp.StatusOk, "successful-ok")
 }
 
-func (s *Server) printJob(request *goipp.Message, document io.Reader, printer model.Printer, deviceID, printerURI string) *goipp.Message {
+func (s *Server) printJob(request *goipp.Message, document io.Reader, printer model.Printer, deviceID, token, printerURI string) *goipp.Message {
 	copies := attrInteger(request.Job, "copies", 1)
 	if copies < 1 || copies > maxSupportedCopies() {
 		return baseResponse(request, goipp.StatusErrorAttributesOrValues, "copy count is not supported by the host")
@@ -400,10 +420,13 @@ func (s *Server) printJob(request *goipp.Message, document io.Reader, printer mo
 	name := attrString(request.Operation, "job-name", "Untitled print job")
 	owner := attrString(request.Operation, "requesting-user-name", deviceID)
 	job := model.Job{ID: relayJobID, PrinterID: printer.ID, PrinterName: printer.DisplayName, OwnerDeviceID: deviceID, OwnerName: owner, DocumentName: name, FilePath: filePath, Status: "queued", Copies: copies}
-	if err := s.store.CreateJobLimited(job, maxActiveJobsPerDevice); err != nil {
+	if err := s.store.CreateJobLimitedAuthorized(job, maxActiveJobsPerDevice, token); err != nil {
 		_ = os.Remove(filePath)
 		if errors.Is(err, store.ErrActiveJobLimit) {
 			return baseResponse(request, goipp.StatusErrorBusy, "active job limit reached for this device")
+		}
+		if errors.Is(err, store.ErrPrinterGrantInvalid) {
+			return baseResponse(request, goipp.StatusErrorForbidden, "printer grant was revoked before job admission")
 		}
 		return baseResponse(request, goipp.StatusErrorInternal, "cannot create print job")
 	}
