@@ -18,22 +18,22 @@
     "dist": "electron-builder"
   },
   "devDependencies": {
-    "@types/node": "^22.15.30",
+    "@types/node": "^26.1.1",
     "@types/react": "^19.1.8",
     "@types/react-dom": "^19.1.6",
-    "@vitejs/plugin-react": "^4.6.0",
-    "concurrently": "^9.2.0",
-    "cross-env": "^7.0.3",
-    "electron": "41.7.1",
+    "@vitejs/plugin-react": "^6.0.3",
+    "concurrently": "^10.0.3",
+    "cross-env": "^10.1.0",
+    "electron": "43.1.1",
     "electron-builder": "^26.0.12",
     "framer-motion": "^12.23.6",
-    "lucide-react": "^0.525.0",
+    "lucide-react": "^1.25.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
-    "typescript": "^5.8.3",
-    "vite": "^7.0.4",
-    "vitest": "^3.2.4",
-    "wait-on": "^8.0.3"
+    "typescript": "^7.0.2",
+    "vite": "^8.1.5",
+    "vitest": "^4.1.10",
+    "wait-on": "^9.0.10"
   },
   "build": {
     "appId": "com.relayprint.desktop",
