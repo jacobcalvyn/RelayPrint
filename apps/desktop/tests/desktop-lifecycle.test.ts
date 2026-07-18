@@ -3,6 +3,9 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const app = readFileSync(fileURLToPath(new URL("../src/renderer/App.tsx", import.meta.url)), "utf8");
+const printers = readFileSync(fileURLToPath(new URL("../src/renderer/features/printers/PrintersView.tsx", import.meta.url)), "utf8");
+const computers = readFileSync(fileURLToPath(new URL("../src/renderer/features/computers/ComputersView.tsx", import.meta.url)), "utf8");
+const settings = readFileSync(fileURLToPath(new URL("../src/renderer/features/settings/SettingsView.tsx", import.meta.url)), "utf8");
 const boundary = readFileSync(fileURLToPath(new URL("../src/renderer/ErrorBoundary.tsx", import.meta.url)), "utf8");
 const main = readFileSync(fileURLToPath(new URL("../src/main/main.ts", import.meta.url)), "utf8");
 const packageConfig = readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8");
@@ -33,7 +36,22 @@ describe("desktop lifecycle hardening", () => {
     expect(main).toContain("window_started_hidden");
     expect(preload).toContain('getStartupSettings: () => ipcRenderer.invoke("app:get-startup-settings")');
     expect(preload).toContain('setStartupSettings: (enabled: boolean) => ipcRenderer.invoke("app:set-startup-settings", enabled)');
-    expect(app).toContain("Start when I sign in");
+    expect(preload).toContain('repairStartupSettings: () => ipcRenderer.invoke("app:repair-startup-settings")');
+    expect(settings).toContain("Start when I sign in");
+    expect(settings).toContain("Repair startup");
+    expect(main).toContain("applyAndVerifyStartupPreference");
+    expect(main).toContain("startup_registration_verified");
+  });
+
+  it("exposes exact application and agent build identity for diagnostics", () => {
+    expect(preload).toContain('getBuildInfo: () => ipcRenderer.invoke("app:get-build-info")');
+    expect(preload).toContain("copyVersionInfo");
+    expect(main).toContain('ipcMain.handle("app:get-build-info"');
+    expect(main).toContain('ipcMain.handle("app:copy-version-info"');
+    expect(settings).toContain("About RelayPrint");
+    expect(settings).toContain("LAN protocol");
+    expect(settings).toContain("Copy version information");
+    expect(agentClient).toContain("protocolVersion: this.ready.protocolVersion");
   });
 
   it("isolates source builds from installed application data", () => {
@@ -47,6 +65,8 @@ describe("desktop lifecycle hardening", () => {
   it("prevents malformed legacy state from becoming an unrecoverable blank window", () => {
     expect(boundary).toContain("RelayPrint needs to reload");
     expect(boundary).toContain("reportRendererError");
+    expect(boundary).toContain("Reset display settings");
+    expect(boundary).toContain("Open logs");
     expect(main).toContain('ipcMain.on("app:renderer-error"');
     expect(main).toContain('scheduleRendererRecovery("process-gone")');
     expect(main).toContain('scheduleRendererRecovery("load-failed")');
@@ -64,17 +84,17 @@ describe("desktop lifecycle hardening", () => {
 
 describe("printer and computer list semantics", () => {
   it("shows availability only for shared local printers or reachable remote printers", () => {
-    expect(app).toContain("share-availability-dot");
-    expect(app).toContain("printer.shared && printer.status !== \"offline\"");
-    expect(app).toContain("onlineHosts.has(printer.hostDeviceId)");
-    expect(app).toContain(">Installed</span>");
-    expect(app).not.toContain("Shared by ${printer.ownerName}");
+    expect(printers).toContain("share-availability-dot");
+    expect(printers).toContain("printer.shared && printer.status !== \"offline\"");
+    expect(printers).toContain("onlineHosts.has(printer.hostDeviceId)");
+    expect(printers).toContain(">Installed</span>");
+    expect(printers).not.toContain("Shared by ${printer.ownerName}");
   });
 
   it("separates this computer from printer hosts", () => {
-    expect(app).toContain("<span>This computer</span>");
-    expect(app).toContain("<span>Printer hosts</span>");
-    expect(app).toContain("printerCountFor");
-    expect(app).not.toContain("device.printerIds.length");
+    expect(computers).toContain("<span>This computer</span>");
+    expect(computers).toContain("<span>Printer hosts</span>");
+    expect(computers).toContain("printerCountFor");
+    expect(computers).not.toContain("device.printerIds.length");
   });
 });

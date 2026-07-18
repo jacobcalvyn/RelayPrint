@@ -1,4 +1,4 @@
-import type { AgentRequest, AgentState } from "./types";
+import type { AgentRequest, AgentState, BuildInfo } from "./types";
 
 async function browserRequest(input: AgentRequest): Promise<unknown> {
   if (!import.meta.env.DEV) {
@@ -39,6 +39,7 @@ export function normalizeAgentState(payload: unknown): AgentState {
   }
   return {
     ...state,
+    build: normalizeBuildInfo(state.build),
     printers: arrayOrEmpty(state.printers).map((printer) => ({
       ...printer,
       capabilities: arrayOrEmpty(printer.capabilities),
@@ -52,6 +53,16 @@ export function normalizeAgentState(payload: unknown): AgentState {
       ...state.network,
       addresses: arrayOrEmpty(state.network.addresses),
     },
+  };
+}
+
+function normalizeBuildInfo(value: BuildInfo | null | undefined): BuildInfo {
+  return {
+    version: typeof value?.version === "string" && value.version ? value.version : "development",
+    commit: typeof value?.commit === "string" && value.commit ? value.commit : "unknown",
+    protocolVersion: typeof value?.protocolVersion === "number" && Number.isInteger(value.protocolVersion) ? value.protocolVersion : 0,
+    os: typeof value?.os === "string" && value.os ? value.os : "unknown",
+    arch: typeof value?.arch === "string" && value.arch ? value.arch : "unknown",
   };
 }
 

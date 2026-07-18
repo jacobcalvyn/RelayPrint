@@ -7,6 +7,8 @@ RelayPrint is a Windows and macOS desktop application for sharing one or more lo
 
 ## Current milestone
 
+The current source release line is `0.2.0-alpha.1`. Exact application, agent, commit, platform, architecture, and LAN-protocol identity is available under **Settings → About RelayPrint**. Version policy and migration requirements are documented in [`docs/versioning.md`](docs/versioning.md) and [`UPGRADING.md`](UPGRADING.md); official binaries, when qualified, are published only through GitHub Releases.
+
 The repository contains the first runnable vertical slice:
 
 - Electron, React, and TypeScript desktop shell.

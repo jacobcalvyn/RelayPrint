@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,8 @@ import (
 
 	"github.com/OpenPrinting/goipp"
 
+	"relayprint/services/agent/internal/buildinfo"
+	"relayprint/services/agent/internal/catalog"
 	"relayprint/services/agent/internal/identity"
 	"relayprint/services/agent/internal/model"
 	"relayprint/services/agent/internal/platform"
@@ -28,6 +31,7 @@ type mockSystem struct {
 	reconfiguredOldURI string
 	reconfiguredURI    string
 	settingsOpen       bool
+	installErr         error
 }
 
 type handlerTransport struct {
@@ -77,7 +81,7 @@ func TestPairingRejectsMissingPrinterCapability(t *testing.T) {
 		t.Fatal(err)
 	}
 	response := pairingResponse{
-		Device: host, CatalogToken: "catalog-token",
+		Device: host, CatalogToken: "catalog-token", ProtocolVersion: buildinfo.ProtocolVersion,
 		Printers: []pairingPrinter{{Printer: model.Printer{ID: "printer_remote", DisplayName: "Office", Status: "ready"}}},
 	}
 	server.remote = &http.Client{Transport: handlerTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -134,6 +138,54 @@ func TestPairingRejectsLegacyHTTPAddressBeforeSendingPIN(t *testing.T) {
 	}
 }
 
+func TestPairingWithCurrentPINRestoresBlockedPeer(t *testing.T) {
+	server, dataStore, _, _ := setupServer(t)
+	publicKey, _, err := identity.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := model.Device{
+		ID: "host_repaired", OwnerName: "Remote", Hostname: "REMOTE-PC",
+		IP: "192.168.1.30", Address: "https://192.168.1.30:53843",
+		Fingerprint: identity.Fingerprint(publicKey), PublicKey: publicKey,
+		Status: "online", Access: "allowed", LastSeen: time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := dataStore.UpsertDevice(host); err != nil {
+		t.Fatal(err)
+	}
+	if err := dataStore.SetDeviceAccess(host.ID, "blocked"); err != nil {
+		t.Fatal(err)
+	}
+	response := pairingResponse{
+		Device: host, CatalogToken: "catalog-token", ProtocolVersion: buildinfo.ProtocolVersion,
+		Printers: []pairingPrinter{{
+			Printer:         model.Printer{ID: "printer_repaired", DisplayName: "Office", Status: "ready"},
+			CapabilityToken: "printer-token",
+		}},
+	}
+	server.remote = &http.Client{Transport: handlerTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(response)
+	})}}
+
+	request := httptest.NewRequest(http.MethodPost, "/v1/devices/"+host.ID+"/pair", strings.NewReader(`{"pin":"123456"}`))
+	request.Header.Set("Authorization", "Bearer local-test-token")
+	request.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	server.LocalHandler("local-test-token").ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("re-pairing failed: %d %s", recorder.Code, recorder.Body.String())
+	}
+	storedHost, err := dataStore.Device(host.ID)
+	if err != nil || storedHost.Access != "allowed" {
+		t.Fatalf("successful re-pairing did not restore the peer: %#v %v", storedHost, err)
+	}
+	storedPrinter, err := dataStore.Printer("printer_repaired")
+	if err != nil || storedPrinter.RemoteToken != "printer-token" {
+		t.Fatalf("successful re-pairing did not persist the catalog: %#v %v", storedPrinter, err)
+	}
+}
+
 func TestRemoteHostEndpointAllowsOnlyCanonicalHTTPSOrigin(t *testing.T) {
 	for _, test := range []struct {
 		address string
@@ -165,6 +217,9 @@ func (m *mockSystem) ListPrinters(string) ([]model.Printer, error) { return nil,
 func (m *mockSystem) InstallRemote(name, uri string) (string, error) {
 	m.installedName = name
 	m.installedURI = uri
+	if m.installErr != nil {
+		return "", m.installErr
+	}
 	return "RelayPrint_Remote_123456", nil
 }
 func (m *mockSystem) ReconfigureRemote(name, _ string, previousURI, uri string) error {
@@ -233,8 +288,17 @@ func TestPairedEndpointMovesOnlyAfterSignedIdentityProof(t *testing.T) {
 	candidate.Address = "https://127.0.0.1:53843"
 	candidate.PublicKey = hostSelf.PublicKey
 	candidate.Access = "discovered"
-	clientServer.verifyDeviceEndpoint(stored, candidate, "test")
-	moved, err := clientStore.Device(hostSelf.ID)
+	clientServer.ObserveDiscoveredDevice(candidate, "test")
+	var moved model.Device
+	var err error
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		moved, err = clientStore.Device(hostSelf.ID)
+		if err == nil && moved.Address == candidate.Address {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if err != nil || moved.Address != candidate.Address || moved.Access != "allowed" || moved.PublicKey != hostSelf.PublicKey {
 		t.Fatalf("signed endpoint move was not persisted: %#v %v", moved, err)
 	}
@@ -245,7 +309,9 @@ func TestPairedEndpointMovesOnlyAfterSignedIdentityProof(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"deviceId":"` + hostSelf.ID + `","fingerprint":"` + hostSelf.Fingerprint + `","publicKey":"` + hostSelf.PublicKey + `","address":"https://127.0.0.1:53844","nonce":"invalid","signature":"invalid"}`))
 	})}}
-	clientServer.verifyDeviceEndpoint(moved, rejected, "test")
+	if _, err := clientServer.proveDeviceEndpoint(context.Background(), moved, rejected); err == nil {
+		t.Fatal("unsigned endpoint proof was accepted")
+	}
 	afterRejected, err := clientStore.Device(hostSelf.ID)
 	if err != nil || afterRejected.Address != candidate.Address {
 		t.Fatalf("unsigned endpoint move was accepted: %#v %v", afterRejected, err)
@@ -295,6 +361,9 @@ func TestPairingReturnsCapabilityAndRotatesPIN(t *testing.T) {
 	}
 	if response.CatalogToken == "" {
 		t.Fatal("pairing response did not include a printer catalog capability")
+	}
+	if response.ProtocolVersion != buildinfo.ProtocolVersion || response.Build.Version == "" || response.Build.Commit == "" {
+		t.Fatalf("pairing response did not include compatible build metadata: %#v", response)
 	}
 	device, err := dataStore.Device("dev_client")
 	if err != nil || device.Access != "allowed" {
@@ -477,6 +546,79 @@ func TestPrinterCatalogSyncAddsNewSharesWithoutPairingAgain(t *testing.T) {
 	}
 }
 
+func TestPrinterCatalogAuthorizationFailureRequiresReconnection(t *testing.T) {
+	server, dataStore, _, _ := setupServer(t)
+	device := model.Device{
+		ID: "forgotten_host", OwnerName: "Forgotten Host", Hostname: "HOST-OLD",
+		Address: "https://host.test", Fingerprint: "fingerprint", PublicKey: "public-key",
+		CatalogToken: "catalog-token", Status: "online", Access: "allowed", LastSeen: time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := dataStore.UpsertDevice(device); err != nil {
+		t.Fatal(err)
+	}
+	server.remote = &http.Client{Transport: handlerTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	})}}
+	_, _, err := server.syncRemoteCatalog(context.Background(), device, device.CatalogToken)
+	var reconnect *catalog.ReconnectRequiredError
+	if !errors.As(err, &reconnect) {
+		t.Fatalf("authorization failure did not require reconnection: %v", err)
+	}
+	stored, storedErr := dataStore.Device(device.ID)
+	if storedErr != nil || stored.Status != "reconnect_required" {
+		t.Fatalf("device was not marked for reconnection: %#v %v", stored, storedErr)
+	}
+}
+
+func TestBlockingDeviceCancelsInFlightCatalogRefresh(t *testing.T) {
+	server, dataStore, _, _ := setupServer(t)
+	device := model.Device{
+		ID: "catalog_blocked_during_refresh", OwnerName: "Remote Host", Hostname: "REMOTE-HOST",
+		Address: "https://192.168.1.30:53843", Fingerprint: "fingerprint",
+		CatalogToken: "catalog-token", Status: "online", Access: "allowed",
+		LastSeen: time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := dataStore.UpsertDevice(device); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{}, 1)
+	cancelled := make(chan struct{}, 1)
+	server.remote = &http.Client{Transport: handlerTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		started <- struct{}{}
+		<-request.Context().Done()
+		cancelled <- struct{}{}
+		w.WriteHeader(http.StatusRequestTimeout)
+	})}}
+	state, err := dataStore.State(server.selfSnapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.catalog.Schedule(state)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("catalog refresh did not start")
+	}
+
+	request := httptest.NewRequest(http.MethodPost, "/v1/devices/"+device.ID+"/access", strings.NewReader(`{"access":"blocked"}`))
+	request.Header.Set("Authorization", "Bearer local-test-token")
+	request.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	server.LocalHandler("local-test-token").ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("block request failed: %d %s", recorder.Code, recorder.Body.String())
+	}
+	select {
+	case <-cancelled:
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("blocking the device did not cancel its in-flight catalog refresh")
+	}
+	stored, err := dataStore.Device(device.ID)
+	if err != nil || stored.Access != "blocked" {
+		t.Fatalf("device was not left blocked: %#v %v", stored, err)
+	}
+}
+
 func TestRemotePrinterInstallAndRemoveUsesNativeQueue(t *testing.T) {
 	server, dataStore, self, system := setupServer(t)
 	device := model.Device{
@@ -523,6 +665,32 @@ func TestRemotePrinterInstallAndRemoveUsesNativeQueue(t *testing.T) {
 	server.LocalHandler("local-test-token").ServeHTTP(removeRecorder, removeRequest)
 	if removeRecorder.Code != http.StatusOK || system.removedName != "RelayPrint_Remote_123456" {
 		t.Fatalf("remove failed: %d %s system=%#v", removeRecorder.Code, removeRecorder.Body.String(), system)
+	}
+}
+
+func TestRemotePrinterInstallReturnsActionablePlatformError(t *testing.T) {
+	server, dataStore, _, system := setupServer(t)
+	device := model.Device{
+		ID: "dev_install_host", OwnerName: "Remote Owner", Hostname: "REMOTE-02", IP: "192.168.1.31",
+		Address: "https://192.168.1.31:53843", Fingerprint: "22:33:44", Status: "online", Access: "allowed",
+	}
+	if err := dataStore.UpsertDevice(device); err != nil {
+		t.Fatal(err)
+	}
+	printer := model.Printer{
+		ID: "remote_install_failure", DisplayName: "Remote Zebra", HostDeviceID: device.ID, Status: "ready",
+		Address: device.Address, IPPURI: "ipp://127.0.0.1:53845/ipp-bridge/dev_install_host/remote_install_failure", RemoteToken: "capability-token",
+	}
+	if err := dataStore.UpsertRemotePrinters(device, []model.Printer{printer}); err != nil {
+		t.Fatal(err)
+	}
+	system.installErr = platform.NewInstallError("spooler_unavailable", "Spooler Stopped")
+	request := httptest.NewRequest(http.MethodPost, "/v1/printers/remote_install_failure/install", nil)
+	request.Header.Set("Authorization", "Bearer local-test-token")
+	recorder := httptest.NewRecorder()
+	server.LocalHandler("local-test-token").ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusBadGateway || !strings.Contains(recorder.Body.String(), `"code":"spooler_unavailable"`) || strings.Contains(recorder.Body.String(), "Spooler Stopped") {
+		t.Fatalf("install error was not stable and sanitized: %d %s", recorder.Code, recorder.Body.String())
 	}
 }
 

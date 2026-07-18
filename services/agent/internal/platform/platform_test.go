@@ -53,3 +53,14 @@ func TestRemoteQueueDescriptionIsConcise(t *testing.T) {
 		t.Fatalf("unexpected remote queue description: %q", got)
 	}
 }
+
+func TestInstallErrorUsesStableUserFacingCodesAndSanitizedDiagnostics(t *testing.T) {
+	err := NewInstallError("spooler_unavailable", " line one\r\n line two ")
+	if err.Code != "spooler_unavailable" || err.Message == "" || err.Diagnostic != "line one line two" {
+		t.Fatalf("unexpected install error: %#v", err)
+	}
+	unknown := NewInstallError("unexpected", strings.Repeat("x", 600))
+	if unknown.Code != "windows_ipp_install_failed" || len(unknown.Diagnostic) != 500 {
+		t.Fatalf("unexpected fallback install error: %#v", unknown)
+	}
+}

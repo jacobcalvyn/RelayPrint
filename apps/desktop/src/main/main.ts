@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { promisify } from "node:util";
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, powerMonitor, powerSaveBlocker, shell, Tray } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, powerMonitor, powerSaveBlocker, shell, Tray } from "electron";
 import { AgentClient, type AgentRequest, type AgentRuntimeStatus } from "./agent-client.js";
 import { ensureDesktopPreferences, writeDesktopPreferences, type DesktopPreferences } from "./desktop-preferences.js";
 import { FileLogger } from "./logger.js";
@@ -104,6 +104,29 @@ function applyStartupPreference(enabled: boolean): void {
     : { openAtLogin: enabled });
 }
 
+function startupDelay(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, milliseconds);
+    timer.unref();
+  });
+}
+
+async function applyAndVerifyStartupPreference(enabled: boolean, source: "initialization" | "user" | "repair"): Promise<StartupSettings> {
+  applyStartupPreference(enabled);
+  let settings = currentStartupSettings();
+  if (enabled && !settings.active && settings.status !== "requires_approval") {
+    await startupDelay(350);
+    applyStartupPreference(true);
+    await startupDelay(350);
+    settings = currentStartupSettings();
+  }
+  logger.info("startup_registration_verified", {
+    source, requested: enabled, active: settings.active, status: settings.status,
+    executable: basename(process.execPath), arguments: process.platform === "win32" ? startupArguments.join(" ") : "",
+  });
+  return settings;
+}
+
 function currentStartupSettings(): StartupSettings {
   const details = loginItemDetails();
   if (!details) {
@@ -120,15 +143,17 @@ function currentStartupSettings(): StartupSettings {
   return { enabled: desktopPreferences.startAtLogin, active, supported: true, status };
 }
 
-function initializeStartupPreference(): void {
+async function initializeStartupPreference(): Promise<void> {
   try {
     const loaded = ensureDesktopPreferences(desktopPreferencesPath);
     desktopPreferences = loaded.preferences;
-    if (startupIsSupported()) applyStartupPreference(desktopPreferences.startAtLogin);
+    const settings = startupIsSupported()
+      ? await applyAndVerifyStartupPreference(desktopPreferences.startAtLogin, "initialization")
+      : currentStartupSettings();
     const details = loginItemDetails();
     if (process.platform === "darwin" && details?.wasOpenedAtLogin) startHidden = true;
     logger.info("startup_preference_initialized", {
-      ...currentStartupSettings(),
+      ...settings,
       created: loaded.created,
       recovered: loaded.recovered,
       startHidden,
@@ -486,6 +511,42 @@ ipcMain.handle("app:open-logs", async (event) => {
   return true;
 });
 
+ipcMain.handle("app:get-build-info", (event) => {
+  if (!event.senderFrame || !isTrustedSender(event.senderFrame.url)) {
+    logger.warn("ipc_rejected", { channel: "app:get-build-info" });
+    throw new Error("Rejected IPC from untrusted sender");
+  }
+  return { version: app.getVersion(), platform: process.platform, arch: process.arch, packaged: app.isPackaged };
+});
+
+ipcMain.handle("app:copy-version-info", (event, value: unknown) => {
+  if (!event.senderFrame || !isTrustedSender(event.senderFrame.url)) {
+    logger.warn("ipc_rejected", { channel: "app:copy-version-info" });
+    throw new Error("Rejected IPC from untrusted sender");
+  }
+  if (!value || typeof value !== "object") throw new Error("Invalid version information");
+  const agent = value as Record<string, unknown>;
+  const fields = ["version", "commit", "os", "arch"] as const;
+  for (const field of fields) {
+    if (typeof agent[field] !== "string" || agent[field].length < 1 || agent[field].length > 100 || /[\r\n]/.test(agent[field])) {
+      throw new Error("Invalid version information");
+    }
+  }
+  if (!Number.isInteger(agent.protocolVersion) || Number(agent.protocolVersion) < 1 || Number(agent.protocolVersion) > 1_000) {
+    throw new Error("Invalid version information");
+  }
+  const summary = [
+    `RelayPrint ${app.getVersion()}`,
+    `Agent ${agent.version}`,
+    `LAN protocol ${agent.protocolVersion}`,
+    `Build ${agent.commit}`,
+    `${process.platform} ${process.arch}`,
+  ].join("\n");
+  clipboard.writeText(summary);
+  logger.info("version_information_copied");
+  return true;
+});
+
 ipcMain.handle("app:get-startup-settings", (event) => {
   if (!event.senderFrame || !isTrustedSender(event.senderFrame.url)) {
     logger.warn("ipc_rejected", { channel: "app:get-startup-settings" });
@@ -501,12 +562,22 @@ ipcMain.handle("app:set-startup-settings", (event, enabled: unknown) => {
   }
   if (typeof enabled !== "boolean") throw new Error("Invalid startup preference");
   if (!startupIsSupported()) throw new Error("Start at sign-in is available only in an installed Windows or macOS app");
-  applyStartupPreference(enabled);
   desktopPreferences = { ...desktopPreferences, startAtLogin: enabled };
   writeDesktopPreferences(desktopPreferencesPath, desktopPreferences);
-  const settings = currentStartupSettings();
-  logger.info("startup_preference_changed", settings);
-  return settings;
+  return applyAndVerifyStartupPreference(enabled, "user").then((settings) => {
+    logger.info("startup_preference_changed", settings);
+    return settings;
+  });
+});
+
+ipcMain.handle("app:repair-startup-settings", async (event) => {
+  if (!event.senderFrame || !isTrustedSender(event.senderFrame.url)) {
+    logger.warn("ipc_rejected", { channel: "app:repair-startup-settings" });
+    throw new Error("Rejected IPC from untrusted sender");
+  }
+  if (!startupIsSupported()) throw new Error("Start at sign-in is available only in an installed Windows or macOS app");
+  if (!desktopPreferences.startAtLogin) throw new Error("Enable Start when I sign in before repairing it");
+  return applyAndVerifyStartupPreference(true, "repair");
 });
 
 ipcMain.handle("app:set-zoom-factor", (event, factor: unknown) => {
@@ -576,7 +647,7 @@ app.on("second-instance", () => {
 
 if (singleInstanceLock) app.whenReady().then(async () => {
   logger.info("app_ready");
-  initializeStartupPreference();
+  await initializeStartupPreference();
   createTray();
   installPowerLifecycleHandlers();
   try {

@@ -16,6 +16,9 @@ type ReadyRecord = {
   lanPort: number;
   ippProxyPort: number;
   pid: number;
+  version: string;
+  commit: string;
+  protocolVersion: number;
 };
 
 export type AgentRuntimeStatus = "starting" | "online" | "offline" | "stopped";
@@ -87,6 +90,9 @@ export class AgentClient {
               pid: this.ready.pid,
               deviceId: this.ready.deviceId,
               lanPort: this.ready.lanPort,
+              version: this.ready.version,
+              commit: this.ready.commit,
+              protocolVersion: this.ready.protocolVersion,
             });
             this.onStatusChange("online");
             if (this.stableTimer) clearTimeout(this.stableTimer);

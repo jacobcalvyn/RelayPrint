@@ -1,5 +1,13 @@
 package model
 
+type BuildInfo struct {
+	Version         string `json:"version"`
+	Commit          string `json:"commit"`
+	ProtocolVersion int    `json:"protocolVersion"`
+	OS              string `json:"os"`
+	Arch            string `json:"arch"`
+}
+
 type SelfDevice struct {
 	ID          string `json:"id"`
 	OwnerName   string `json:"ownerName"`
@@ -81,6 +89,7 @@ type NetworkStatus struct {
 
 type State struct {
 	Self     SelfDevice    `json:"self"`
+	Build    BuildInfo     `json:"build"`
 	Printers []Printer     `json:"printers"`
 	Devices  []Device      `json:"devices"`
 	Jobs     []Job         `json:"jobs"`

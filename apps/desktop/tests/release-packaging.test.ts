@@ -7,6 +7,9 @@ import { describe, expect, it } from "vitest";
 const root = resolve(import.meta.dirname, "../../..");
 const desktop = JSON.parse(readFileSync(resolve(root, "apps/desktop/package.json"), "utf8"));
 const releaseWorkflow = readFileSync(resolve(root, ".github/workflows/release.yml"), "utf8");
+const verifyRelease = readFileSync(resolve(root, "scripts/verify-release.mjs"), "utf8");
+const releaseNotes = readFileSync(resolve(root, "scripts/generate-release-notes.mjs"), "utf8");
+const releaseConfig = readFileSync(resolve(root, ".github/release.yml"), "utf8");
 
 describe("release packaging", () => {
   it("bundles the project legal documents", () => {
@@ -24,6 +27,12 @@ describe("release packaging", () => {
   it("uses versioned platform and architecture artifact names", () => {
     expect(desktop.build.mac.artifactName).toBe("RelayPrint-${version}-macos-${arch}.${ext}");
     expect(desktop.build.win.artifactName).toBe("RelayPrint-${version}-windows-${arch}.${ext}");
+  });
+
+  it("requires packaged agents to report clean matching build metadata", () => {
+    expect(verifyRelease).toContain('spawnSync(path, ["--version"]');
+    expect(verifyRelease).toContain("build.version !== desktopManifest.version");
+    expect(verifyRelease).toContain('build.commit.endsWith("-dirty")');
   });
 
   it("enables hardened macOS signing and notarization", () => {
@@ -67,5 +76,15 @@ describe("release packaging", () => {
       const body = releaseWorkflow.slice(start, end);
       expect(body.indexOf("Install dependencies and verify source")).toBeLessThan(body.indexOf("Require "));
     }
+  });
+
+  it("publishes version-specific notes with categorized pull requests", () => {
+    expect(releaseNotes).toContain("CHANGELOG.md has no release section");
+    expect(releaseNotes).toContain('"Compatibility", "Qualification", "Known limitations"');
+    expect(releaseConfig).toContain("breaking-change");
+    expect(releaseConfig).toContain("platform:windows");
+    expect(releaseWorkflow).toContain("scripts/generate-release-notes.mjs");
+    expect(releaseWorkflow).toContain("--generate-notes");
+    expect(releaseWorkflow).toContain("--latest=false");
   });
 });

@@ -12,8 +12,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,11 +19,17 @@ import (
 
 	"github.com/OpenPrinting/goipp"
 
+	"relayprint/services/agent/internal/buildinfo"
+	"relayprint/services/agent/internal/catalog"
 	"relayprint/services/agent/internal/identity"
 	"relayprint/services/agent/internal/ippserver"
+	"relayprint/services/agent/internal/jobservice"
 	"relayprint/services/agent/internal/model"
+	pairingservice "relayprint/services/agent/internal/pairing"
+	"relayprint/services/agent/internal/peers"
 	"relayprint/services/agent/internal/platform"
 	"relayprint/services/agent/internal/printqueue"
+	"relayprint/services/agent/internal/remoteclient"
 	"relayprint/services/agent/internal/securetransport"
 	"relayprint/services/agent/internal/store"
 )
@@ -38,23 +42,21 @@ type Server struct {
 	devToken      bool
 	ipp           *ippserver.Server
 	queue         *printqueue.Manager
+	jobs          *jobservice.Service
 	remote        *http.Client
 	network       NetworkMonitor
 	ippProxyPort  int
 	selfMu        sync.RWMutex
 	discoveryMu   sync.RWMutex
 	discoveryScan func()
-	catalogMu     sync.Mutex
-	catalogNext   map[string]time.Time
-	rebindMu      sync.Mutex
-	rebindNext    map[string]time.Time
-	spoolDir      string
+	catalog       *catalog.Coordinator
+	pairing       *pairingservice.Service
+	peerManager   *peers.Manager
 }
 
 const (
-	publicProtocolVersion = 3
-	DefaultIPPProxyPort   = 53845
-	maxIPPProxyResponse   = 4 * 1024 * 1024
+	DefaultIPPProxyPort = 53845
+	maxIPPProxyResponse = 4 * 1024 * 1024
 )
 
 type NetworkMonitor interface {
@@ -64,7 +66,17 @@ type NetworkMonitor interface {
 	OpenSettings() error
 }
 
+// Options exposes dependency injection for deterministic integration tests.
+// Production callers use New, which always enables the pinned TLS client.
+type Options struct {
+	RemoteClient *http.Client
+}
+
 func New(dataStore *store.Store, system platform.System, self model.SelfDevice, refresh func() error, spoolDir string, devToken bool, network NetworkMonitor, ippProxyPort int) (*Server, error) {
+	return NewWithOptions(dataStore, system, self, refresh, spoolDir, devToken, network, ippProxyPort, Options{})
+}
+
+func NewWithOptions(dataStore *store.Store, system platform.System, self model.SelfDevice, refresh func() error, spoolDir string, devToken bool, network NetworkMonitor, ippProxyPort int, options Options) (*Server, error) {
 	if ippProxyPort < 1 || ippProxyPort > 65535 {
 		return nil, errors.New("invalid local IPP proxy port")
 	}
@@ -72,11 +84,28 @@ func New(dataStore *store.Store, system platform.System, self model.SelfDevice, 
 	if err != nil {
 		return nil, err
 	}
-	return &Server{
+	queue := printqueue.New(dataStore, system, spoolDir)
+	server := &Server{
 		store: dataStore, system: system, self: self, refresh: refresh, devToken: devToken,
-		ipp: ipp, queue: printqueue.New(dataStore, system, spoolDir), network: network, ippProxyPort: ippProxyPort, spoolDir: spoolDir,
-		catalogNext: make(map[string]time.Time), rebindNext: make(map[string]time.Time),
-	}, nil
+		ipp: ipp, queue: queue, network: network, ippProxyPort: ippProxyPort,
+		remote: options.RemoteClient,
+	}
+	server.jobs = jobservice.New(dataStore, queue, server.selfSnapshot, spoolDir)
+	server.catalog = catalog.New(
+		func() (model.State, error) { return server.store.State(server.selfSnapshot()) },
+		func(device model.Device, printers []model.Printer) string {
+			return legacyCatalogCredential(device.ID, printers)
+		},
+		server.syncRemoteCatalog,
+	)
+	server.pairing = pairingservice.New(dataStore, server.selfSnapshot)
+	server.peerManager = peers.New(dataStore, server.proveDeviceEndpoint, func(deviceID string) {
+		server.catalog.Invalidate(deviceID)
+		if state, err := server.store.State(server.selfSnapshot()); err == nil {
+			server.catalog.Schedule(state)
+		}
+	})
+	return server, nil
 }
 
 func (s *Server) LocalHandler(token string) http.Handler {
@@ -111,73 +140,19 @@ func (s *Server) SetDiscoveryScan(scan func()) {
 }
 
 // RunBackground keeps remote printer catalogs fresh even when no desktop
-// renderer is open. Calls are rate-limited by scheduleCatalogSync.
+// renderer is open. The catalog coordinator rate-limits peer requests.
 func (s *Server) RunBackground(ctx context.Context) {
-	go func() {
-		ticker := time.NewTicker(catalogSyncInterval)
-		defer ticker.Stop()
-		for {
-			state, err := s.store.State(s.selfSnapshot())
-			if err != nil {
-				log.Printf("event=printer_catalog_background_failed reason=state_unavailable")
-			} else {
-				s.scheduleCatalogSync(state)
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-			}
-		}
-	}()
+	if s.catalog != nil {
+		s.catalog.Run(ctx)
+	}
 }
 
 // ObserveDiscoveredDevice keeps paired endpoints pinned until the candidate
 // proves possession of the same Ed25519 identity key.
 func (s *Server) ObserveDiscoveredDevice(device model.Device, method string) {
-	existing, err := s.store.Device(device.ID)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && existing.Access == "discovered") {
-		if err := s.store.UpsertDevice(device); err != nil {
-			log.Printf("event=device_discovery_store_failed device_id=%s", device.ID)
-		}
-		return
+	if s.peerManager != nil {
+		s.peerManager.Observe(device, method)
 	}
-	if err != nil {
-		log.Printf("event=device_discovery_store_failed device_id=%s", device.ID)
-		return
-	}
-	if existing.Fingerprint != device.Fingerprint || (existing.PublicKey != "" && existing.PublicKey != device.PublicKey) {
-		log.Printf("event=device_discovery_rejected method=%s device_id=%s reason=identity_mismatch", method, device.ID)
-		return
-	}
-	if device.Address == existing.Address {
-		device.Access = existing.Access
-		device.CatalogToken = existing.CatalogToken
-		device.PrinterIDs = existing.PrinterIDs
-		if existing.PublicKey != "" {
-			device.PublicKey = existing.PublicKey
-		}
-		if err := s.store.UpsertDevice(device); err != nil {
-			log.Printf("event=device_discovery_store_failed device_id=%s", device.ID)
-		}
-		return
-	}
-	if existing.Access == "blocked" {
-		return
-	}
-	if existing.PublicKey == "" && (!identity.ValidPublicKey(device.PublicKey) || identity.Fingerprint(device.PublicKey) != existing.Fingerprint) {
-		log.Printf("event=device_endpoint_rebind_rejected device_id=%s reason=public_key_unavailable", device.ID)
-		return
-	}
-	now := time.Now()
-	s.rebindMu.Lock()
-	if now.Before(s.rebindNext[device.ID]) {
-		s.rebindMu.Unlock()
-		return
-	}
-	s.rebindNext[device.ID] = now.Add(5 * time.Second)
-	s.rebindMu.Unlock()
-	go s.verifyDeviceEndpoint(existing, device, method)
 }
 
 func (s *Server) PublicHandler() http.Handler {
@@ -202,7 +177,8 @@ func (s *Server) PublicHandler() http.Handler {
 				"id": self.ID, "ownerName": self.OwnerName, "hostname": self.Hostname, "fingerprint": self.Fingerprint, "publicKey": self.PublicKey,
 			},
 			"printers":        shared,
-			"protocolVersion": publicProtocolVersion,
+			"build":           buildinfo.Current(),
+			"protocolVersion": buildinfo.ProtocolVersion,
 			"requiresPairing": true,
 		})
 	})
@@ -375,7 +351,7 @@ func (s *Server) cors(next http.Handler) http.Handler {
 }
 
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
-	s.writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "version": 1, "time": time.Now().UTC().Format(time.RFC3339)})
+	s.writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "apiVersion": 1, "build": buildinfo.Current(), "time": time.Now().UTC().Format(time.RFC3339)})
 }
 
 func (s *Server) state(w http.ResponseWriter, r *http.Request) {
@@ -385,12 +361,13 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r != nil && r.Method == http.MethodGet && r.URL.Path == "/v1/state" {
-		s.scheduleCatalogSync(state)
+		s.catalog.Schedule(state)
 		s.mergeRemoteQueues(r.Context(), &state)
 	}
 	if s.network != nil {
 		state.Network = s.network.Snapshot()
 	}
+	state.Build = model.BuildInfo(buildinfo.Current())
 	s.writeJSON(w, http.StatusOK, state)
 }
 
@@ -411,7 +388,11 @@ func (s *Server) discoverNetwork(w http.ResponseWriter, _ *http.Request) {
 		s.writeError(w, http.StatusServiceUnavailable, errors.New("LAN discovery is not running"))
 		return
 	}
+	s.catalog.InvalidateAll()
 	scan()
+	if state, err := s.store.State(s.selfSnapshot()); err == nil {
+		s.catalog.Schedule(state)
+	}
 	log.Printf("event=discovery_scan_requested source=desktop")
 	s.state(w, nil)
 }
@@ -470,6 +451,12 @@ func (s *Server) installPrinter(w http.ResponseWriter, r *http.Request) {
 	if printer.SystemName == "" {
 		systemName, err := s.system.InstallRemote(printer.DisplayName, printer.IPPURI)
 		if err != nil {
+			var installErr *platform.InstallError
+			if errors.As(err, &installErr) {
+				log.Printf("event=printer_install_failed printer_id=%s code=%s detail=%q", printer.ID, installErr.Code, installErr.Diagnostic)
+				s.writeAPIError(w, http.StatusBadGateway, installErr.Code, installErr.Message)
+				return
+			}
 			s.writeError(w, http.StatusBadGateway, err)
 			return
 		}
@@ -646,61 +633,11 @@ func (s *Server) mergeRemoteQueues(ctx context.Context, state *model.State) {
 }
 
 func remotePrinterEndpoint(printer model.Printer, suffix string) (string, string, error) {
-	if printer.RemoteToken == "" || len(printer.RemoteToken) > 512 {
-		return "", "", errors.New("invalid remote printer capability")
-	}
-	endpoint, err := remoteHostEndpoint(printer.Address, "/v1/public/printers/"+url.PathEscape(printer.ID)+suffix)
-	if err != nil {
-		return "", "", errors.New("invalid remote printer host")
-	}
-	return endpoint, printer.RemoteToken, nil
+	return remoteclient.PrinterEndpoint(printer, suffix)
 }
 
 func remoteHostEndpoint(address, endpointPath string) (string, error) {
-	target, err := url.Parse(address)
-	if err != nil || target.Scheme != "https" || target.Host == "" || target.User != nil || target.Opaque != "" || target.RawPath != "" || (target.Path != "" && target.Path != "/") || target.ForceQuery || target.RawQuery != "" || target.Fragment != "" || !strings.HasPrefix(endpointPath, "/") {
-		return "", errors.New("host has an invalid saved network address")
-	}
-	return "https://" + target.Host + endpointPath, nil
-}
-
-const catalogSyncInterval = 12 * time.Second
-
-func (s *Server) scheduleCatalogSync(state model.State) {
-	now := time.Now()
-	for _, device := range state.Devices {
-		if device.Access != "allowed" || device.Address == "" || device.Fingerprint == "" {
-			continue
-		}
-		credential := device.CatalogToken
-		if credential == "" {
-			credential = legacyCatalogCredential(device.ID, state.Printers)
-		}
-		if credential == "" {
-			continue
-		}
-		s.catalogMu.Lock()
-		next := s.catalogNext[device.ID]
-		if now.Before(next) {
-			s.catalogMu.Unlock()
-			continue
-		}
-		s.catalogNext[device.ID] = now.Add(catalogSyncInterval)
-		s.catalogMu.Unlock()
-
-		go func(device model.Device, credential string) {
-			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-			defer cancel()
-			changed, bootstrapped, err := s.syncRemoteCatalog(ctx, device, credential)
-			if err != nil {
-				log.Printf("event=printer_catalog_sync_failed device_id=%s reason=%q", device.ID, err.Error())
-				return
-			}
-			if changed || bootstrapped {
-				log.Printf("event=printer_catalog_synced device_id=%s changed=%t capability_bootstrapped=%t", device.ID, changed, bootstrapped)
-			}
-		}(device, credential)
-	}
+	return remoteclient.HostEndpoint(address, endpointPath)
 }
 
 func legacyCatalogCredential(deviceID string, printers []model.Printer) string {
@@ -741,11 +678,20 @@ func (s *Server) syncRemoteCatalog(ctx context.Context, device model.Device, cre
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
+		if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
+			if err := s.store.MarkDeviceReconnectRequired(device.ID); err != nil {
+				log.Printf("event=printer_catalog_reconnect_state_failed device_id=%s", device.ID)
+			}
+			return false, false, catalog.NewReconnectRequiredError(response.StatusCode)
+		}
 		return false, false, fmt.Errorf("host returned HTTP %d", response.StatusCode)
 	}
 	var catalog catalogResponse
 	if err := json.NewDecoder(io.LimitReader(response.Body, 2<<20)).Decode(&catalog); err != nil {
 		return false, false, errors.New("host returned an invalid printer catalog")
+	}
+	if catalog.ProtocolVersion != 0 && catalog.ProtocolVersion != buildinfo.ProtocolVersion {
+		return false, false, fmt.Errorf("host requires an incompatible RelayPrint LAN protocol (host=%d local=%d)", catalog.ProtocolVersion, buildinfo.ProtocolVersion)
 	}
 	if catalog.Device.ID != device.ID || catalog.Device.Fingerprint != device.Fingerprint || catalog.CatalogToken == "" || !identity.ValidPublicKey(catalog.Device.PublicKey) || identity.Fingerprint(catalog.Device.PublicKey) != catalog.Device.Fingerprint {
 		return false, false, errors.New("host identity changed during printer catalog sync")
@@ -760,6 +706,9 @@ func (s *Server) syncRemoteCatalog(ctx context.Context, device model.Device, cre
 	if err != nil {
 		return false, false, err
 	}
+	if err := ctx.Err(); err != nil {
+		return false, false, err
+	}
 	newIDs := make([]string, 0, len(catalog.Printers))
 	for _, printer := range remotePrinters {
 		newIDs = append(newIDs, printer.ID)
@@ -767,6 +716,9 @@ func (s *Server) syncRemoteCatalog(ctx context.Context, device model.Device, cre
 	changed := !sameStringSet(device.PrinterIDs, newIDs)
 	metadataChanged := false
 	for _, printer := range remotePrinters {
+		if err := ctx.Err(); err != nil {
+			return false, false, err
+		}
 		stored, err := s.store.Printer(printer.ID)
 		if err != nil || stored.Source != "remote" {
 			continue
@@ -793,6 +745,9 @@ func (s *Server) syncRemoteCatalog(ctx context.Context, device model.Device, cre
 	device.Status = "online"
 	device.Access = "allowed"
 	device.LastSeen = time.Now().UTC().Format(time.RFC3339)
+	if err := ctx.Err(); err != nil {
+		return false, false, err
+	}
 	if err := s.store.UpsertDevice(device); err != nil {
 		return false, false, err
 	}
@@ -851,15 +806,14 @@ type pairingRequest struct {
 }
 
 type pairingResponse struct {
-	Device       model.Device     `json:"device"`
-	Printers     []pairingPrinter `json:"printers"`
-	CatalogToken string           `json:"catalogToken"`
+	Device          model.Device     `json:"device"`
+	Printers        []pairingPrinter `json:"printers"`
+	CatalogToken    string           `json:"catalogToken"`
+	Build           buildinfo.Info   `json:"build"`
+	ProtocolVersion int              `json:"protocolVersion"`
 }
 
-type pairingPrinter struct {
-	model.Printer
-	CapabilityToken string `json:"capabilityToken"`
-}
+type pairingPrinter = pairingservice.PrinterGrant
 
 type catalogRequest struct {
 	DeviceID    string `json:"deviceId"`
@@ -867,9 +821,11 @@ type catalogRequest struct {
 }
 
 type catalogResponse struct {
-	Device       model.Device     `json:"device"`
-	Printers     []pairingPrinter `json:"printers"`
-	CatalogToken string           `json:"catalogToken"`
+	Device          model.Device     `json:"device"`
+	Printers        []pairingPrinter `json:"printers"`
+	CatalogToken    string           `json:"catalogToken"`
+	Build           buildinfo.Info   `json:"build"`
+	ProtocolVersion int              `json:"protocolVersion"`
 }
 
 type publicInfoResponse struct {
@@ -880,7 +836,8 @@ type publicInfoResponse struct {
 		Fingerprint string `json:"fingerprint"`
 		PublicKey   string `json:"publicKey"`
 	} `json:"device"`
-	ProtocolVersion int `json:"protocolVersion"`
+	ProtocolVersion int            `json:"protocolVersion"`
+	Build           buildinfo.Info `json:"build"`
 }
 
 type identityProofRequest struct {
@@ -950,68 +907,42 @@ func (s *Server) identityProof(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) verifyDeviceEndpoint(existing, candidate model.Device, method string) {
+func (s *Server) proveDeviceEndpoint(ctx context.Context, existing, candidate model.Device) (string, error) {
 	verificationKey := existing.PublicKey
 	if verificationKey == "" && identity.ValidPublicKey(candidate.PublicKey) && identity.Fingerprint(candidate.PublicKey) == existing.Fingerprint {
 		verificationKey = candidate.PublicKey
 	}
 	if verificationKey == "" {
-		return
+		return "", errors.New("peer identity key is unavailable")
 	}
 	nonce, err := identity.Token()
 	if err != nil {
-		return
+		return "", err
 	}
 	encoded, err := json.Marshal(identityProofRequest{Nonce: nonce})
 	if err != nil {
-		return
+		return "", err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(candidate.Address, "/")+"/v1/public/identity-proof", bytes.NewReader(encoded))
 	if err != nil {
-		return
+		return "", err
 	}
 	request.Header.Set("Content-Type", "application/json")
 	response, err := s.clientFor(existing, 3*time.Second).Do(request)
 	if err != nil {
-		log.Printf("event=device_endpoint_rebind_rejected method=%s device_id=%s reason=proof_unavailable", method, candidate.ID)
-		return
+		return "", errors.New("identity proof is unavailable")
 	}
 	defer response.Body.Close()
 	var proof identityProofResponse
 	if response.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&proof) != nil {
-		log.Printf("event=device_endpoint_rebind_rejected method=%s device_id=%s reason=invalid_proof", method, candidate.ID)
-		return
+		return "", errors.New("peer returned an invalid identity proof")
 	}
 	expectedAddress := strings.TrimRight(candidate.Address, "/")
 	message := identityProofMessage(existing.ID, existing.Fingerprint, expectedAddress, nonce)
 	if proof.DeviceID != existing.ID || proof.Fingerprint != existing.Fingerprint || proof.PublicKey != verificationKey || proof.Address != expectedAddress || proof.Nonce != nonce || !identity.Verify(verificationKey, message, proof.Signature) {
-		log.Printf("event=device_endpoint_rebind_rejected method=%s device_id=%s reason=signature_mismatch", method, candidate.ID)
-		return
+		return "", errors.New("peer identity proof did not match the pinned identity")
 	}
-	current, err := s.store.Device(existing.ID)
-	if err != nil || current.Access != "allowed" || (current.PublicKey != "" && current.PublicKey != verificationKey) || current.Fingerprint != existing.Fingerprint {
-		return
-	}
-	current.PublicKey = verificationKey
-	current.OwnerName = candidate.OwnerName
-	current.Hostname = candidate.Hostname
-	current.IP = candidate.IP
-	current.Address = candidate.Address
-	current.Status = "online"
-	current.LastSeen = time.Now().UTC().Format(time.RFC3339)
-	if err := s.store.UpsertDevice(current); err != nil {
-		log.Printf("event=device_endpoint_rebind_failed device_id=%s reason=store_failed", candidate.ID)
-		return
-	}
-	log.Printf("event=device_endpoint_rebound method=%s device_id=%s address=%s", method, candidate.ID, candidate.Address)
-	if state, err := s.store.State(s.selfSnapshot()); err == nil {
-		s.catalogMu.Lock()
-		delete(s.catalogNext, candidate.ID)
-		s.catalogMu.Unlock()
-		s.scheduleCatalogSync(state)
-	}
+	return verificationKey, nil
 }
 
 func (s *Server) probeDevice(w http.ResponseWriter, r *http.Request) {
@@ -1056,7 +987,7 @@ func (s *Server) probeDevice(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	self := s.selfSnapshot()
-	if info.ProtocolVersion != publicProtocolVersion || info.Device.ID == "" || info.Device.ID == self.ID || info.Device.Fingerprint == "" || info.Device.OwnerName == "" || info.Device.Hostname == "" || len(info.Device.ID) > 128 || len(info.Device.Fingerprint) > 256 || !identity.ValidPublicKey(info.Device.PublicKey) || identity.Fingerprint(info.Device.PublicKey) != info.Device.Fingerprint {
+	if info.ProtocolVersion != buildinfo.ProtocolVersion || info.Device.ID == "" || info.Device.ID == self.ID || info.Device.Fingerprint == "" || info.Device.OwnerName == "" || info.Device.Hostname == "" || len(info.Device.ID) > 128 || len(info.Device.Fingerprint) > 256 || !identity.ValidPublicKey(info.Device.PublicKey) || identity.Fingerprint(info.Device.PublicKey) != info.Device.Fingerprint {
 		s.writeError(w, http.StatusConflict, errors.New("the address is not a compatible RelayPrint computer"))
 		return
 	}
@@ -1108,15 +1039,7 @@ func isAllowedIPv4LinkLocal(ip net.IP) bool {
 }
 
 func (s *Server) clientFor(device model.Device, timeout time.Duration) *http.Client {
-	if s.remote != nil {
-		client := *s.remote
-		client.Timeout = timeout
-		if client.CheckRedirect == nil {
-			client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
-		}
-		return &client
-	}
-	return securetransport.Client(device.PublicKey, device.Fingerprint, timeout)
+	return remoteclient.For(device, s.remote, timeout)
 }
 
 func (s *Server) acceptPairing(w http.ResponseWriter, r *http.Request) {
@@ -1125,21 +1048,17 @@ func (s *Server) acceptPairing(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	self := s.selfSnapshot()
-	if body.Device.ID == "" || body.Device.ID == self.ID || body.Device.Fingerprint == "" || !identity.ValidPublicKey(body.Device.PublicKey) || identity.Fingerprint(body.Device.PublicKey) != body.Device.Fingerprint {
-		s.writeError(w, http.StatusBadRequest, errors.New("invalid requester identity"))
-		return
-	}
-	if existing, err := s.store.Device(body.Device.ID); err == nil {
-		if (existing.Access == "allowed" || existing.Access == "blocked") && existing.Fingerprint != body.Device.Fingerprint {
-			s.writeError(w, http.StatusConflict, errors.New("paired device identity changed; forget the old device before pairing again"))
+	sourceIP, _, _ := net.SplitHostPort(r.RemoteAddr)
+	result, err := s.pairing.Accept(body.Device, body.PIN, remoteHost(r.RemoteAddr), sourceIP, time.Now())
+	if err != nil {
+		if errors.Is(err, pairingservice.ErrInvalidRequesterIdentity) {
+			s.writeError(w, http.StatusBadRequest, err)
 			return
 		}
-		body.Device.IP = existing.IP
-		body.Device.Address = existing.Address
-	}
-	newPIN, err := s.store.ConsumePairingPIN(remoteHost(r.RemoteAddr), body.PIN, time.Now())
-	if err != nil {
+		if errors.Is(err, pairingservice.ErrPairedIdentityChanged) {
+			s.writeError(w, http.StatusConflict, err)
+			return
+		}
 		if errors.Is(err, store.ErrPairingRateLimited) {
 			w.Header().Set("Retry-After", strconv.Itoa(int((10*time.Minute)/time.Second)))
 			log.Printf("event=pairing_rejected reason=rate_limited remote=%s", remoteHost(r.RemoteAddr))
@@ -1155,38 +1074,10 @@ func (s *Server) acceptPairing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.selfMu.Lock()
-	s.self.PairingPIN = newPIN
+	s.self.PairingPIN = result.NewPIN
 	s.selfMu.Unlock()
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && body.Device.IP == "" {
-		body.Device.IP = host
-	}
-	body.Device.Status = "online"
-	body.Device.Access = "discovered"
-	body.Device.LastSeen = time.Now().UTC().Format(time.RFC3339)
-	if err := s.store.UpsertDevice(body.Device); err != nil {
-		s.writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	if err := s.store.CompleteDevicePairing(body.Device.ID); err != nil {
-		s.writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	printers, err := s.sharedPrinterCatalog(body.Device.ID)
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	catalogToken, err := s.store.EnsureDeviceCatalogToken(body.Device.ID)
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	hostDevice := model.Device{
-		ID: self.ID, OwnerName: self.OwnerName, Hostname: self.Hostname, Fingerprint: self.Fingerprint, PublicKey: self.PublicKey,
-		Status: "online", Access: "allowed", LastSeen: time.Now().UTC().Format(time.RFC3339),
-	}
-	log.Printf("event=pairing_accepted device_id=%s printer_count=%d remote=%s", body.Device.ID, len(printers), remoteHost(r.RemoteAddr))
-	s.writeJSON(w, http.StatusOK, pairingResponse{Device: hostDevice, Printers: printers, CatalogToken: catalogToken})
+	log.Printf("event=pairing_accepted device_id=%s printer_count=%d remote=%s", result.RequesterID, len(result.Printers), remoteHost(r.RemoteAddr))
+	s.writeJSON(w, http.StatusOK, pairingResponse{Device: result.Host, Printers: result.Printers, CatalogToken: result.CatalogToken, Build: buildinfo.Current(), ProtocolVersion: buildinfo.ProtocolVersion})
 }
 
 func (s *Server) publicCatalog(w http.ResponseWriter, r *http.Request) {
@@ -1195,53 +1086,21 @@ func (s *Server) publicCatalog(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	device, err := s.store.Device(body.DeviceID)
-	if err != nil || body.DeviceID == "" || body.Fingerprint == "" || device.Fingerprint != body.Fingerprint {
-		log.Printf("event=printer_catalog_rejected reason=invalid_device remote=%s", remoteHost(r.RemoteAddr))
-		s.writeError(w, http.StatusForbidden, errors.New("invalid catalog capability"))
-		return
-	}
 	provided := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	catalogToken, bootstrapped, err := s.store.AuthorizeDeviceCatalog(body.DeviceID, provided)
+	result, err := s.pairing.Catalog(body.DeviceID, body.Fingerprint, provided, time.Now())
 	if err != nil {
 		log.Printf("event=printer_catalog_rejected reason=invalid_capability device_id=%s remote=%s", body.DeviceID, remoteHost(r.RemoteAddr))
-		s.writeError(w, http.StatusForbidden, errors.New("invalid catalog capability"))
-		return
-	}
-	printers, err := s.sharedPrinterCatalog(body.DeviceID)
-	if err != nil {
+		if errors.Is(err, pairingservice.ErrInvalidCatalogCapability) {
+			s.writeError(w, http.StatusForbidden, err)
+			return
+		}
 		s.writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	self := s.selfSnapshot()
-	hostDevice := model.Device{
-		ID: self.ID, OwnerName: self.OwnerName, Hostname: self.Hostname, Fingerprint: self.Fingerprint, PublicKey: self.PublicKey,
-		Status: "online", Access: "allowed", LastSeen: time.Now().UTC().Format(time.RFC3339),
-	}
-	if bootstrapped {
+	if result.Bootstrapped {
 		log.Printf("event=printer_catalog_capability_bootstrapped device_id=%s", body.DeviceID)
 	}
-	s.writeJSON(w, http.StatusOK, catalogResponse{Device: hostDevice, Printers: printers, CatalogToken: catalogToken})
-}
-
-func (s *Server) sharedPrinterCatalog(deviceID string) ([]pairingPrinter, error) {
-	state, err := s.store.State(s.selfSnapshot())
-	if err != nil {
-		return nil, err
-	}
-	printers := make([]pairingPrinter, 0)
-	for _, printer := range state.Printers {
-		if printer.Source != "local" || !printer.Shared {
-			continue
-		}
-		token, err := s.store.EnsurePrinterGrant(printer.ID, deviceID)
-		if err != nil {
-			return nil, err
-		}
-		printer.SystemName = ""
-		printers = append(printers, pairingPrinter{Printer: printer, CapabilityToken: token})
-	}
-	return printers, nil
+	s.writeJSON(w, http.StatusOK, catalogResponse{Device: result.Host, Printers: result.Printers, CatalogToken: result.CatalogToken, Build: buildinfo.Current(), ProtocolVersion: buildinfo.ProtocolVersion})
 }
 
 func (s *Server) pairDevice(w http.ResponseWriter, r *http.Request) {
@@ -1301,7 +1160,7 @@ func (s *Server) pairDevice(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, response.StatusCode, errors.New("pairing was rejected by the host"))
 		return
 	}
-	if pair.Device.ID != device.ID || pair.Device.Fingerprint != device.Fingerprint || pair.CatalogToken == "" || len(pair.CatalogToken) > 512 || !identity.ValidPublicKey(pair.Device.PublicKey) || identity.Fingerprint(pair.Device.PublicKey) != pair.Device.Fingerprint || (device.PublicKey != "" && pair.Device.PublicKey != device.PublicKey) {
+	if (pair.ProtocolVersion != 0 && pair.ProtocolVersion != buildinfo.ProtocolVersion) || pair.Device.ID != device.ID || pair.Device.Fingerprint != device.Fingerprint || pair.CatalogToken == "" || len(pair.CatalogToken) > 512 || !identity.ValidPublicKey(pair.Device.PublicKey) || identity.Fingerprint(pair.Device.PublicKey) != pair.Device.Fingerprint || (device.PublicKey != "" && pair.Device.PublicKey != device.PublicKey) {
 		s.writeError(w, http.StatusConflict, errors.New("pairing identity does not match the discovered host"))
 		return
 	}
@@ -1318,10 +1177,15 @@ func (s *Server) pairDevice(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	if err := s.store.CompleteDevicePairing(pair.Device.ID); err != nil {
+		s.writeError(w, http.StatusInternalServerError, err)
+		return
+	}
 	if err := s.store.UpsertRemotePrinters(pair.Device, remotePrinters); err != nil {
 		s.writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	s.catalog.Invalidate(pair.Device.ID)
 	log.Printf("event=pairing_completed device_id=%s printer_count=%d", pair.Device.ID, len(remotePrinters))
 	s.state(w, nil)
 }
@@ -1337,6 +1201,9 @@ func (s *Server) deviceAccess(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.SetDeviceAccess(r.PathValue("id"), body.Access); err != nil {
 		s.writeError(w, http.StatusBadRequest, err)
 		return
+	}
+	if body.Access == "blocked" {
+		s.catalog.Invalidate(r.PathValue("id"))
 	}
 	log.Printf("event=device_access device_id=%s access=%s", r.PathValue("id"), body.Access)
 	s.state(w, nil)
@@ -1377,6 +1244,7 @@ func (s *Server) forgetDevice(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	s.catalog.Invalidate(deviceID)
 	log.Printf("event=device_forgotten device_id=%s removed_queues=%d", deviceID, removedQueues)
 	s.state(w, nil)
 }
@@ -1392,43 +1260,23 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	printer, err := s.store.Printer(body.PrinterID)
+	state, _, err := s.jobs.Submit(jobservice.Input{
+		PrinterID: body.PrinterID, DocumentName: body.DocumentName,
+		FilePath: body.FilePath, Copies: body.Copies,
+	})
 	if err != nil {
-		s.writeError(w, http.StatusNotFound, errors.New("printer not found"))
-		return
-	}
-	if body.FilePath == "" {
-		s.writeError(w, http.StatusBadRequest, errors.New("file path is required"))
-		return
-	}
-	ownedPath, err := printqueue.ResolveOwnedFile(s.spoolDir, body.FilePath)
-	if err != nil {
-		s.writeError(w, http.StatusBadRequest, errors.New("print file must be an agent-owned spool file"))
-		return
-	}
-	info, err := os.Stat(ownedPath)
-	if err != nil || !info.Mode().IsRegular() {
-		s.writeError(w, http.StatusBadRequest, errors.New("print file is not a readable regular file"))
-		return
-	}
-	if info.Size() > 100*1024*1024 {
-		s.writeError(w, http.StatusRequestEntityTooLarge, errors.New("print file exceeds 100 MB"))
-		return
-	}
-	documentName := strings.TrimSpace(body.DocumentName)
-	if documentName == "" {
-		documentName = filepath.Base(ownedPath)
-	}
-	job := model.Job{
-		PrinterID: printer.ID, PrinterName: printer.DisplayName, OwnerDeviceID: s.self.ID, OwnerName: s.self.OwnerName,
-		DocumentName: documentName, FilePath: ownedPath, Copies: body.Copies, Status: "queued",
-	}
-	job.ID, err = identity.RandomID("job")
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	if err := s.store.CreateJobLimited(job, 10); err != nil {
+		if errors.Is(err, jobservice.ErrPrinterNotFound) {
+			s.writeError(w, http.StatusNotFound, err)
+			return
+		}
+		if errors.Is(err, jobservice.ErrFileRequired) || errors.Is(err, jobservice.ErrFileOwnership) || errors.Is(err, jobservice.ErrFileInvalid) {
+			s.writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		if errors.Is(err, jobservice.ErrFileTooLarge) {
+			s.writeError(w, http.StatusRequestEntityTooLarge, err)
+			return
+		}
 		if errors.Is(err, store.ErrActiveJobLimit) {
 			s.writeError(w, http.StatusTooManyRequests, errors.New("this device already has 10 active jobs for the printer"))
 			return
@@ -1436,9 +1284,6 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	log.Printf("event=job_created job_id=%s printer_id=%s source=%s copies=%d", job.ID, printer.ID, printer.Source, job.Copies)
-	state, _ := s.store.State(s.self)
-	go s.queue.Run(job.ID, printer, ownedPath, body.Copies)
 	s.writeJSON(w, http.StatusAccepted, state)
 }
 

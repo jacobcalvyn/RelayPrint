@@ -10,8 +10,12 @@ export const themeOptions: Array<{ value: ThemePreference; label: string; descri
 ];
 
 export function readThemePreference(storage: Pick<Storage, "getItem"> = window.localStorage): ThemePreference {
-  const value = storage.getItem(themeStorageKey);
-  return value === "light" || value === "dark" || value === "system" ? value : "system";
+  try {
+    const value = storage.getItem(themeStorageKey);
+    return value === "light" || value === "dark" || value === "system" ? value : "system";
+  } catch {
+    return "system";
+  }
 }
 
 export function resolveTheme(preference: ThemePreference, systemPrefersDark: boolean): ResolvedTheme {

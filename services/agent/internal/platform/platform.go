@@ -9,6 +9,39 @@ import (
 	"relayprint/services/agent/internal/model"
 )
 
+type InstallError struct {
+	Code       string
+	Message    string
+	Diagnostic string
+}
+
+func (e *InstallError) Error() string { return e.Message }
+
+func NewInstallError(code, diagnostic string) *InstallError {
+	messages := map[string]string{
+		"spooler_unavailable":        "Windows Print Spooler is not running. Start it and try again.",
+		"windows_ipp_unavailable":    "This Windows installation does not support driverless IPP printer installation.",
+		"access_denied":              "Windows blocked printer installation. Check printer permissions and try again.",
+		"invalid_ipp_uri":            "Windows rejected the RelayPrint printer address. Update both computers and pair again.",
+		"queue_verification_failed":  "Windows created the printer but RelayPrint could not verify it.",
+		"windows_ipp_install_failed": "Windows could not install the printer. Open Printers & scanners and try again.",
+	}
+	message, ok := messages[code]
+	if !ok {
+		code = "windows_ipp_install_failed"
+		message = messages[code]
+	}
+	return &InstallError{Code: code, Message: message, Diagnostic: sanitizeDiagnostic(diagnostic)}
+}
+
+func sanitizeDiagnostic(value string) string {
+	value = strings.Join(strings.Fields(value), " ")
+	if len(value) > 500 {
+		value = value[:500]
+	}
+	return value
+}
+
 type System interface {
 	ListPrinters(deviceID string) ([]model.Printer, error)
 	InstallRemote(displayName, ippURI string) (string, error)

@@ -12,6 +12,8 @@ The Electron application is the control surface. It does not own the LAN listene
 
 The desktop app starts the agent as a supervised child process and waits for an explicit readiness record before accepting renderer requests. Packaged builds register the app at login and keep the agent alive when the window is closed, so sharing does not depend on a visible window.
 
+The agent keeps transport handlers in `internal/api`, durable operations in focused `internal/store` files, and application behavior in `internal/pairing`, `internal/catalog`, `internal/jobservice`, `internal/peers`, and `internal/remoteclient`. Discovery candidates cannot replace a paired endpoint until the peer proves possession of its pinned identity. The renderer follows the same boundary: `App.tsx` owns the shell, feature directories own screens, and `app/useAgentState.ts` owns completion-based refresh scheduling.
+
 ## Print path
 
 The target print path is:
@@ -34,3 +36,5 @@ Before claiming native-print completion, the implementation must prove all four 
 - macOS client to macOS host.
 
 Each path must cover discovery, OS printer registration, capability query, print, queue observation, cancel, host restart, sleep/resume, client reconnect, upgrade, uninstall, and forget-device behavior. The current vertical slice supplies the control plane, IPP Everywhere data plane, pinned TLS transport, capability-token authorization, and native queue registration adapters. Protocol 3 changed the transport and queue endpoint, so every row must be qualified again from signed release artifacts. See `docs/release-qualification.md`; no row is release-qualified yet.
+
+`npm run test:integration` exercises the in-process host/client control plane, including catalog updates after pairing. It is regression evidence only and does not qualify any physical-machine row.

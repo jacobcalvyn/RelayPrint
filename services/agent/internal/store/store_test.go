@@ -72,6 +72,36 @@ func openTestStore(t *testing.T) *Store {
 	return s
 }
 
+func TestSchemaMigrationsAreVersionedAndIdempotent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "relayprint-migrations.db")
+	first, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var applied int
+	if err := first.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&applied); err != nil {
+		t.Fatal(err)
+	}
+	if applied != len(schemaMigrations) {
+		t.Fatalf("unexpected migration count: got %d want %d", applied, len(schemaMigrations))
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen migrated store: %v", err)
+	}
+	t.Cleanup(func() { _ = second.Close() })
+	if err := second.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&applied); err != nil {
+		t.Fatal(err)
+	}
+	if applied != len(schemaMigrations) {
+		t.Fatalf("reopen changed migration count: got %d want %d", applied, len(schemaMigrations))
+	}
+}
+
 func TestEnsureSelfIsDurable(t *testing.T) {
 	s := openTestStore(t)
 	first, err := s.EnsureSelf("Alex", "TEST-HOST-01")
@@ -280,6 +310,44 @@ func TestRemotePrinterIdentityCannotMoveBetweenHosts(t *testing.T) {
 	stored, err := s.Printer(printer.ID)
 	if err != nil || stored.HostDeviceID != hostA.ID || stored.IPPURI != printer.IPPURI || stored.RemoteToken != printer.RemoteToken || stored.SystemName != "RelayPrint_Office" {
 		t.Fatalf("printer ownership changed after conflict: %#v %v", stored, err)
+	}
+}
+
+func TestRemotePrinterRefreshCannotRestoreBlockedDevice(t *testing.T) {
+	s := openTestStore(t)
+	device := model.Device{
+		ID: "blocked_catalog_host", OwnerName: "Host", Hostname: "HOST-01",
+		Address: "https://192.168.1.20:53843", Access: "allowed", Status: "online",
+		LastSeen: time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := s.UpsertDevice(device); err != nil {
+		t.Fatal(err)
+	}
+	printer := model.Printer{
+		ID: "blocked_catalog_printer", DisplayName: "Office", Address: device.Address,
+		IPPURI:      "ipp://127.0.0.1:53845/ipp-bridge/blocked_catalog_host/blocked_catalog_printer",
+		RemoteToken: "token-before-block", Status: "ready",
+	}
+	if err := s.UpsertRemotePrinters(device, []model.Printer{printer}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetDeviceAccess(device.ID, "blocked"); err != nil {
+		t.Fatal(err)
+	}
+
+	stalePrinter := printer
+	stalePrinter.DisplayName = "Attacker-controlled refresh"
+	stalePrinter.RemoteToken = "token-after-block"
+	if err := s.UpsertRemotePrinters(device, []model.Printer{stalePrinter}); !errors.Is(err, ErrDeviceNotAllowed) {
+		t.Fatalf("blocked catalog refresh was accepted: %v", err)
+	}
+	storedDevice, err := s.Device(device.ID)
+	if err != nil || storedDevice.Access != "blocked" {
+		t.Fatalf("blocked device was restored by catalog persistence: %#v %v", storedDevice, err)
+	}
+	storedPrinter, err := s.Printer(printer.ID)
+	if err != nil || storedPrinter.DisplayName != printer.DisplayName || storedPrinter.RemoteToken != printer.RemoteToken {
+		t.Fatalf("blocked catalog refresh changed printer metadata: %#v %v", storedPrinter, err)
 	}
 }
 

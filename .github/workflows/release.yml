@@ -41,6 +41,7 @@ jobs:
           git fetch --no-tags origin main
           TAG_COMMIT=$(git rev-parse "${GITHUB_SHA}^{commit}")
           git merge-base --is-ancestor "$TAG_COMMIT" origin/main
+          node scripts/generate-release-notes.mjs "$VERSION" "$RUNNER_TEMP/RELEASE_NOTES.md"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
   macos:
@@ -68,6 +69,8 @@ jobs:
           go-version: "1.25.12"
           cache: true
       - name: Install dependencies and verify source
+        env:
+          RELAYPRINT_BUILD_COMMIT: ${{ github.sha }}
         run: |
           npm ci
           npm run generate:attributions
@@ -154,6 +157,8 @@ jobs:
           go-version: "1.25.12"
           cache: true
       - name: Install dependencies and verify source
+        env:
+          RELAYPRINT_BUILD_COMMIT: ${{ github.sha }}
         run: |
           npm ci
           npm run generate:attributions
@@ -242,6 +247,7 @@ jobs:
           VERSION: ${{ needs.validate.outputs.version }}
         run: |
           node scripts/generate-sbom.mjs "release-assets/RelayPrint-${VERSION}.spdx.json"
+          node scripts/generate-release-notes.mjs "$VERSION" "release-assets/RELEASE_NOTES.md"
           node scripts/verify-release.mjs release-assets/RelayPrint-*.dmg release-assets/RelayPrint-*.zip release-assets/RelayPrint-*-windows-x64.exe --write-checksums
           mv SHA256SUMS.txt release-assets/SHA256SUMS.txt
       - name: Attest release set
@@ -256,10 +262,10 @@ jobs:
       - name: Create GitHub pre-release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >-
-          gh release create "$GITHUB_REF_NAME" release-assets/RelayPrint-*.dmg
-          release-assets/RelayPrint-*.zip release-assets/RelayPrint-*.exe
-          release-assets/RelayPrint-*.spdx.json release-assets/SHA256SUMS.txt
-          --verify-tag --prerelease --generate-notes
-          --title "RelayPrint $GITHUB_REF_NAME"
-          --notes "Alpha release. Review CHANGELOG.md and docs/release-qualification.md before deployment; only trusted LAN use and the tested host/client paths are supported."
+        run: |
+          NOTES=$(cat release-assets/RELEASE_NOTES.md)
+          gh release create "$GITHUB_REF_NAME" release-assets/RelayPrint-*.dmg \
+            release-assets/RelayPrint-*.zip release-assets/RelayPrint-*.exe \
+            release-assets/RelayPrint-*.spdx.json release-assets/SHA256SUMS.txt \
+            --verify-tag --prerelease --latest=false --generate-notes \
+            --title "RelayPrint $GITHUB_REF_NAME" --notes "$NOTES"

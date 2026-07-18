@@ -1,8 +1,23 @@
 export type DeviceAccess = "discovered" | "allowed" | "blocked";
-export type DeviceStatus = "online" | "offline";
+export type DeviceStatus = "online" | "offline" | "reconnect_required";
 export type PrinterStatus = "ready" | "busy" | "paused" | "offline";
 export type JobStatus = "held" | "queued" | "printing" | "stopped" | "cancelling" | "completed" | "failed" | "cancelled" | "unknown";
 export type NetworkAccessStatus = "checking" | "available" | "needs_attention";
+
+export type BuildInfo = {
+  version: string;
+  commit: string;
+  protocolVersion: number;
+  os: string;
+  arch: string;
+};
+
+export type DesktopBuildInfo = {
+  version: string;
+  platform: "darwin" | "win32" | "linux";
+  arch: string;
+  packaged: boolean;
+};
 
 export type SelfDevice = {
   id: string;
@@ -78,6 +93,7 @@ export type NetworkStatus = {
 
 export type AgentState = {
   self: SelfDevice;
+  build: BuildInfo;
   printers: Printer[];
   devices: Device[];
   jobs: Job[];
@@ -103,8 +119,11 @@ declare global {
       platform: "darwin" | "win32" | "linux";
       request: (input: AgentRequest) => Promise<unknown>;
       openLogs: () => Promise<boolean>;
+      getBuildInfo: () => Promise<DesktopBuildInfo>;
+      copyVersionInfo: (agent: BuildInfo) => Promise<boolean>;
       getStartupSettings: () => Promise<StartupSettings>;
       setStartupSettings: (enabled: boolean) => Promise<StartupSettings>;
+      repairStartupSettings: () => Promise<StartupSettings>;
       setZoomFactor: (factor: number) => Promise<number>;
       resetLocalNetworkPermission: () => Promise<boolean>;
       rendererReady: () => void;

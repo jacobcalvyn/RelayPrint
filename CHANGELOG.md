@@ -4,6 +4,8 @@ All notable user-visible changes to RelayPrint will be documented in this file. 
 
 ## [Unreleased]
 
+## [0.2.0-alpha.1] - 2026-07-18
+
 ### Added
 
 - Public-release compliance documents and packaged legal notices.
@@ -11,11 +13,33 @@ All notable user-visible changes to RelayPrint will be documented in this file. 
 - TLS 1.3 LAN transport with RelayPrint public-key pinning and a stable loopback IPP proxy.
 - Keychain-backed secrets on macOS and DPAPI-protected secrets on Windows.
 - Tag-only signed and notarized pre-release workflow plus a physical-machine qualification matrix.
+- Visible application, agent, source-build, platform, architecture, and LAN-protocol identity in Settings and diagnostic logs.
+- Recovery actions for renderer failures and operating-system startup registration.
+
+### Changed
+
+- Remote catalog synchronization uses per-peer backoff, deduplicated failure logging, and an explicit reconnection state after authorization is revoked.
+- Windows remote queue installation performs spooler and IPP preflight checks, verifies the resulting queue, and returns stable actionable error codes.
 
 ### Security
 
 - Capability tokens and the Ed25519 identity private key are encrypted before storage in SQLite.
 - Protocol-2 pairings are revoked during the protocol-3 migration and must be paired again.
+
+### Compatibility
+
+- All computers must run protocol 3 and must be paired again after upgrading from `0.1.19`.
+- Existing protocol-2 remote queues should be removed and installed again.
+
+### Qualification
+
+- Automated Go, Vitest, integration, packaging-metadata, and cross-platform compile gates are required.
+- The physical Windows/macOS host-client matrix remains a release-owner gate and must be reported in the GitHub pre-release notes.
+
+### Known limitations
+
+- This remains alpha software for trusted private LANs.
+- Public binaries require maintainer-owned Apple and Windows signing credentials and must not be published from a local dirty build.
 
 ## [0.1.19] - 2026-07-16
 

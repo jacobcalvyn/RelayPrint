@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 
@@ -59,6 +60,7 @@ function verifyUnpacked(directory) {
 			throw new Error(`${basename(directory)} contains an unexpected application version`);
 		}
 		for (const executable of [main, agent]) verifyBinaryArchitecture(executable, expectedArch);
+		verifyAgentBuild(agent);
 		return;
 	}
 	if (normalizedDirectory.endsWith("/win-unpacked")) {
@@ -66,9 +68,24 @@ function verifyUnpacked(directory) {
 		const agent = rawFiles.find((path) => path.replaceAll("\\", "/").endsWith("/resources/bin/relayprint-agent.exe"));
 		if (!main || !agent) throw new Error(`${basename(directory)} is missing a Windows executable`);
 		for (const executable of [main, agent]) verifyBinaryArchitecture(executable, "x64");
+		verifyAgentBuild(agent);
 		return;
 	}
 	throw new Error(`Unrecognized unpacked release directory: ${basename(directory)}`);
+}
+
+function verifyAgentBuild(path) {
+  const result = spawnSync(path, ["--version"], { encoding: "utf8", windowsHide: true });
+  if (result.status !== 0) throw new Error(`${basename(path)} did not report build metadata`);
+  let build;
+  try {
+    build = JSON.parse(result.stdout.trim());
+  } catch {
+    throw new Error(`${basename(path)} returned invalid build metadata`);
+  }
+  if (build.version !== desktopManifest.version || !build.commit || build.commit === "unknown" || build.commit.endsWith("-dirty") || !Number.isInteger(build.protocolVersion) || build.protocolVersion < 1) {
+    throw new Error(`${basename(path)} contains incomplete or mismatched build metadata`);
+  }
 }
 
 function verifyBinaryArchitecture(path, expected) {

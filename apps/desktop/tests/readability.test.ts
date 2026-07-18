@@ -4,6 +4,11 @@ import { describe, expect, it } from "vitest";
 
 const styles = readFileSync(fileURLToPath(new URL("../src/renderer/styles.css", import.meta.url)), "utf8");
 const app = readFileSync(fileURLToPath(new URL("../src/renderer/App.tsx", import.meta.url)), "utf8");
+const appTypes = readFileSync(fileURLToPath(new URL("../src/renderer/app/types.ts", import.meta.url)), "utf8");
+const settings = readFileSync(fileURLToPath(new URL("../src/renderer/features/settings/SettingsView.tsx", import.meta.url)), "utf8");
+const network = readFileSync(fileURLToPath(new URL("../src/renderer/features/network/NetworkReadiness.tsx", import.meta.url)), "utf8");
+const printers = readFileSync(fileURLToPath(new URL("../src/renderer/features/printers/PrintersView.tsx", import.meta.url)), "utf8");
+const renderer = [app, appTypes, settings, network, printers].join("\n");
 const main = readFileSync(fileURLToPath(new URL("../src/main/main.ts", import.meta.url)), "utf8");
 const rendererMain = readFileSync(fileURLToPath(new URL("../src/renderer/main.tsx", import.meta.url)), "utf8");
 
@@ -22,19 +27,19 @@ describe("desktop readability", () => {
   });
 
   it("offers persistent interface scaling and visible accessibility semantics", () => {
-    expect(app).toContain('label: "Large"');
-    expect(app).toContain('label: "Extra large"');
+    expect(renderer).toContain('label: "Large"');
+    expect(renderer).toContain('label: "Extra large"');
     expect(app).toContain('aria-live="polite"');
     expect(app).toContain('aria-current={view === item.id ? "page" : undefined}');
-    expect(app).toContain('aria-pressed={uiScale === option.value}');
-    expect(app).not.toContain('style.setProperty("zoom"');
+    expect(renderer).toContain('aria-pressed={uiScale === option.value}');
+    expect(renderer).not.toContain('style.setProperty("zoom"');
     expect(app).toContain('rootStyle.setProperty("--font-body"');
     expect(main).toContain('ipcMain.handle("app:set-zoom-factor"');
   });
 
   it("offers persistent system, light, and dark themes without a startup flash", () => {
-    expect(app).toContain('role="radiogroup"');
-    expect(app).toContain('aria-checked={theme === option.value}');
+    expect(renderer).toContain('role="radiogroup"');
+    expect(renderer).toContain('aria-checked={theme === option.value}');
     expect(app).toContain('window.localStorage.setItem(themeStorageKey, theme)');
     expect(app).toContain('query.addEventListener("change", apply)');
     expect(rendererMain).toContain("bootstrapTheme();");
@@ -44,13 +49,13 @@ describe("desktop readability", () => {
   });
 
   it("keeps technical diagnostics out of the main work surfaces", () => {
-    expect(app).not.toContain("LAN print workspace");
-    expect(app).not.toContain("Discover a RelayPrint host automatically");
-    expect(app).not.toContain("Automatic discovery: mDNS");
-    expect(app).not.toContain("Agent online");
-    expect(app).toContain("Ready to find computers");
-    expect(app).toContain("Printer details");
-    expect(app).toContain("Local network access");
+    expect(renderer).not.toContain("LAN print workspace");
+    expect(renderer).not.toContain("Discover a RelayPrint host automatically");
+    expect(renderer).not.toContain("Automatic discovery: mDNS");
+    expect(renderer).not.toContain("Agent online");
+    expect(renderer).toContain("Ready to find computers");
+    expect(renderer).toContain("Printer details");
+    expect(renderer).toContain("Local network access");
     expect(styles).not.toContain("radial-gradient");
   });
 });

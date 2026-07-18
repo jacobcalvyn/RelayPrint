@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
@@ -17,6 +17,20 @@ const executable = selected.goos === "windows" ? "relayprint-agent.exe" : "relay
 const goCache = join(root, ".cache", "go-build");
 const goModCache = join(root, ".cache", "go-mod");
 const clangCache = join(root, ".cache", "clang");
+const version = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version;
+
+function gitOutput(args) {
+  const result = spawnSync("git", args, { cwd: root, encoding: "utf8" });
+  return result.status === 0 ? result.stdout.trim() : "";
+}
+
+const releaseCommit = process.env.RELAYPRINT_BUILD_COMMIT?.trim();
+if (releaseCommit && !/^[0-9a-f]{7,64}$/i.test(releaseCommit)) {
+  throw new Error("RELAYPRINT_BUILD_COMMIT must be a hexadecimal Git commit");
+}
+const sourceCommit = releaseCommit || gitOutput(["rev-parse", "--short=12", "HEAD"]) || "unknown";
+const dirty = !releaseCommit && gitOutput(["status", "--porcelain"]) !== "";
+const buildCommit = `${sourceCommit}${dirty ? "-dirty" : ""}`;
 
 mkdirSync(binDir, { recursive: true });
 mkdirSync(goCache, { recursive: true });
@@ -24,9 +38,14 @@ mkdirSync(goModCache, { recursive: true });
 mkdirSync(clangCache, { recursive: true });
 
 const goArgs = ["build", "-trimpath"];
+const ldflags = [
+  `-X relayprint/services/agent/internal/buildinfo.Version=${version}`,
+  `-X relayprint/services/agent/internal/buildinfo.Commit=${buildCommit}`,
+];
 if (selected.goos === "darwin") {
-  goArgs.push("-ldflags=-linkmode=external");
+  ldflags.push("-linkmode=external");
 }
+goArgs.push("-ldflags", ldflags.join(" "));
 goArgs.push("-o", join(binDir, executable), "./services/agent/cmd/agent");
 
 const result = spawnSync(

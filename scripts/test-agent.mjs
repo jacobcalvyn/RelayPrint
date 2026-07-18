@@ -14,7 +14,7 @@ const goArgs = ["test"];
 if (process.platform === "darwin") {
   goArgs.push("-ldflags=-linkmode=external");
 }
-goArgs.push("./services/agent/...");
+goArgs.push(process.argv[2] ?? "./services/agent/...");
 
 const result = spawnSync("go", goArgs, {
   cwd: root,

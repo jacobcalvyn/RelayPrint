@@ -1,6 +1,6 @@
 {
   "name": "relayprint",
-  "version": "0.1.19",
+  "version": "0.2.0-alpha.1",
   "private": true,
   "license": "Apache-2.0",
   "description": "Authorized peer-to-peer printer sharing for Windows and macOS",
@@ -10,18 +10,21 @@
   "scripts": {
     "generate:attributions": "node scripts/generate-third-party-notices.mjs",
     "generate:sbom": "node scripts/generate-sbom.mjs",
+    "release:notes": "node scripts/generate-release-notes.mjs",
     "build:agent": "node scripts/build-agent.mjs",
     "build:agent:windows": "node scripts/build-agent.mjs windows-amd64",
     "build": "npm run build:agent && npm --workspace @relayprint/desktop run build",
     "dev": "npm run build:agent && npm --workspace @relayprint/desktop run dev",
     "dev:web": "npm --workspace @relayprint/desktop run dev:web",
     "check:public": "node scripts/check-public-tree.mjs",
+    "check:release-notes": "node scripts/generate-release-notes.mjs --check",
     "typecheck": "npm --workspace @relayprint/desktop run typecheck",
     "test": "npm run test:agent && npm run test:ui",
     "test:agent": "node scripts/test-agent.mjs",
+    "test:integration": "node scripts/test-agent.mjs ./services/agent/integration",
     "test:ui": "npm --workspace @relayprint/desktop run test",
     "verify:release": "node scripts/verify-release.mjs",
-    "verify": "npm run check:public && npm run typecheck && npm test && npm run build"
+    "verify": "npm run check:public && npm run check:release-notes && npm run typecheck && npm test && npm run build"
   },
   "engines": {
     "node": ">=22.12"

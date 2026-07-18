@@ -44,6 +44,14 @@ type printBridgeResponse struct {
 	Error string `json:"error"`
 }
 
+type windowsPrinterInstallResult struct {
+	OK       bool   `json:"ok"`
+	Code     string `json:"code"`
+	Message  string `json:"message"`
+	Category string `json:"category"`
+	ErrorID  string `json:"errorId"`
+}
+
 func newSystem() System { return windowsSystem{} }
 
 func runPowerShell(script string) ([]byte, error) {
@@ -134,10 +142,29 @@ func (windowsSystem) OpenPrinterSettings() error {
 
 func (windowsSystem) InstallRemote(displayName, ippURI string) (string, error) {
 	name := windowsRemoteQueueName(displayName, ippURI)
-	script := `Add-Printer -Name ` + psLiteral(name) + ` -IppURL ` + psLiteral(ippURI)
+	script := `$ErrorActionPreference = 'Stop'; ` +
+		`function Complete([bool]$ok, [string]$code, [string]$message, [string]$category, [string]$errorId) { ` +
+		`[Console]::Out.Write((@{ ok=$ok; code=$code; message=$message; category=$category; errorId=$errorId } | ConvertTo-Json -Compress)); if ($ok) { exit 0 } else { exit 1 } }; ` +
+		`$name = ` + psLiteral(name) + `; $uri = ` + psLiteral(ippURI) + `; try { ` +
+		`$spooler = Get-Service -Name Spooler -ErrorAction Stop; if ($spooler.Status -ne 'Running') { Complete $false 'spooler_unavailable' 'Print Spooler is not running' '' '' }; ` +
+		`$command = Get-Command Add-Printer -ErrorAction Stop; if (-not $command.Parameters.ContainsKey('IppURL')) { Complete $false 'windows_ipp_unavailable' 'Add-Printer does not support IppURL' '' '' }; ` +
+		`$existing = Get-Printer -Name $name -ErrorAction SilentlyContinue; if ($null -ne $existing) { Complete $true '' 'Printer already exists' '' '' }; ` +
+		`Add-Printer -Name $name -IppURL $uri -ErrorAction Stop; $installed = Get-Printer -Name $name -ErrorAction SilentlyContinue; ` +
+		`if ($null -eq $installed) { Complete $false 'queue_verification_failed' 'Get-Printer did not return the new queue' '' '' }; Complete $true '' 'Printer installed' '' '' ` +
+		`} catch { $category = [string]$_.CategoryInfo.Category; $id = [string]$_.FullyQualifiedErrorId; $code = 'windows_ipp_install_failed'; ` +
+		`if ($category -eq 'PermissionDenied' -or $_.Exception -is [System.UnauthorizedAccessException]) { $code = 'access_denied' } ` +
+		`elseif ($category -eq 'InvalidArgument') { $code = 'invalid_ipp_uri' }; Complete $false $code $_.Exception.Message $category $id }`
 	out, err := runPowerShell(script)
-	if err != nil {
-		return "", fmt.Errorf("install remote printer: %s", strings.TrimSpace(string(out)))
+	var result windowsPrinterInstallResult
+	if decodeErr := json.Unmarshal([]byte(strings.TrimSpace(string(out))), &result); decodeErr != nil {
+		if err == nil {
+			return "", NewInstallError("queue_verification_failed", "PowerShell returned an invalid success response")
+		}
+		return "", NewInstallError("windows_ipp_install_failed", strings.TrimSpace(string(out))+" "+err.Error())
+	}
+	if err != nil || !result.OK {
+		detail := strings.TrimSpace(strings.Join([]string{result.Message, result.Category, result.ErrorID}, " "))
+		return "", NewInstallError(result.Code, detail)
 	}
 	return name, nil
 }

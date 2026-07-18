@@ -25,6 +25,8 @@ Source builds use `RelayPrint Development` instead of the installed application'
 - Keep pull requests small enough to review and explain the user-visible behavior.
 - Add or update tests for every behavior change.
 - Update the security model when trust boundaries, credentials, discovery, pairing, or print transport change.
+- Add user-visible changes to the `Unreleased` section of `CHANGELOG.md`; release preparation moves them into the exact package version.
+- Label pull requests with the release-note category and platform impact. Use `skip-changelog` only for changes with no user, operator, security, or compatibility impact.
 - Never commit logs, databases, spool files, credentials, signing material, local network identifiers, or generated installers.
 - Use `npm ci`; do not hand-edit lockfiles.
 

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"relayprint/services/agent/internal/api"
+	"relayprint/services/agent/internal/buildinfo"
 	"relayprint/services/agent/internal/discovery"
 	"relayprint/services/agent/internal/identity"
 	"relayprint/services/agent/internal/logging"
@@ -31,6 +32,7 @@ import (
 )
 
 func main() {
+	versionFlag := flag.Bool("version", false, "print build metadata and exit")
 	localPort := flag.Int("local-port", 0, "loopback control port; zero selects an available port")
 	lanPort := flag.Int("lan-port", discovery.DefaultLANPort, "LAN service port; zero selects an available development port")
 	ippProxyPort := flag.Int("ipp-proxy-port", api.DefaultIPPProxyPort, "loopback IPP bridge port; zero selects an available development port")
@@ -41,6 +43,11 @@ func main() {
 	devToken := flag.String("dev-token", "", "fixed local token for browser development only")
 	networkScopeFlag := flag.String("network-scope", "auto", "network exposure: auto, lan, or loopback")
 	flag.Parse()
+	if *versionFlag {
+		encoded, _ := json.Marshal(buildinfo.Current())
+		fmt.Println(string(encoded))
+		return
+	}
 	fatalIf(validateLANPort(*lanPort))
 	fatalIf(validateLoopbackPort(*ippProxyPort))
 	networkScope, err := resolveNetworkScope(*networkScopeFlag, *demo, *devToken)
@@ -58,7 +65,8 @@ func main() {
 		defer logWriter.Close()
 		log.SetOutput(io.MultiWriter(os.Stderr, logWriter))
 	}
-	log.Printf("event=agent_start version=0.1.19 os=%s arch=%s pid=%d", runtime.GOOS, runtime.GOARCH, os.Getpid())
+	build := buildinfo.Current()
+	log.Printf("event=agent_start version=%s commit=%s protocol=%d os=%s arch=%s pid=%d", build.Version, build.Commit, build.ProtocolVersion, runtime.GOOS, runtime.GOARCH, os.Getpid())
 	log.Printf("event=agent_network_scope scope=%s requested=%s demo=%t dev_token=%t", networkScope, *networkScopeFlag, *demo, *devToken != "")
 
 	dataStore, err := store.Open(filepath.Join(*dataDir, "relayprint.db"))
@@ -192,13 +200,16 @@ func main() {
 	}
 
 	ready := map[string]any{
-		"type":         "ready",
-		"localUrl":     "http://" + localListener.Addr().String(),
-		"lanPort":      actualLANPort,
-		"ippProxyPort": actualIPPProxyPort,
-		"token":        token,
-		"deviceId":     self.ID,
-		"pid":          os.Getpid(),
+		"type":            "ready",
+		"localUrl":        "http://" + localListener.Addr().String(),
+		"lanPort":         actualLANPort,
+		"ippProxyPort":    actualIPPProxyPort,
+		"token":           token,
+		"deviceId":        self.ID,
+		"pid":             os.Getpid(),
+		"version":         build.Version,
+		"commit":          build.Commit,
+		"protocolVersion": build.ProtocolVersion,
 	}
 	encoded, _ := json.Marshal(ready)
 	fmt.Println(string(encoded))
