@@ -36,50 +36,58 @@ type Events struct {
 }
 
 type Service struct {
-	server      *zeroconf.Server
-	udp         *udpDiscovery
-	cancel      context.CancelFunc
-	ctx         context.Context
-	self        model.SelfDevice
-	lanPort     int
-	onDevice    func(model.Device, string)
-	events      Events
-	scanNow     chan struct{}
-	methodsMu   sync.Mutex
-	methods     map[string]bool
-	recentMu    sync.Mutex
-	recent      map[string]time.Time
-	verifySlots chan struct{}
-	httpClient  *http.Client
+	server               *zeroconf.Server
+	udp                  *udpDiscovery
+	mdnsCancel           context.CancelFunc
+	cancel               context.CancelFunc
+	ctx                  context.Context
+	self                 model.SelfDevice
+	lanPort              int
+	onDevice             func(model.Device, string)
+	events               Events
+	scanNow              chan struct{}
+	methodsMu            sync.Mutex
+	methods              map[string]bool
+	recentMu             sync.Mutex
+	recent               map[string]time.Time
+	verifySlots          chan struct{}
+	httpClient           *http.Client
+	listInterfaces       func() ([]lanInterface, error)
+	selectScanInterfaces func([]lanInterface) ([]lanInterface, string)
+	networkMu            sync.Mutex
+	networkSignature     string
+	scanPlanMu           sync.Mutex
+	scanPlanSignature    string
+	closed               bool
 }
 
 func Start(parent context.Context, self model.SelfDevice, port int, onDevice func(model.Device, string), events Events) (*Service, error) {
 	ctx, cancel := context.WithCancel(parent)
 	service := &Service{
-		cancel:      cancel,
-		ctx:         ctx,
-		self:        self,
-		lanPort:     port,
-		onDevice:    onDevice,
-		events:      events,
-		scanNow:     make(chan struct{}, 1),
-		methods:     map[string]bool{},
-		recent:      map[string]time.Time{},
-		verifySlots: make(chan struct{}, verificationLimit),
+		cancel:               cancel,
+		ctx:                  ctx,
+		self:                 self,
+		lanPort:              port,
+		onDevice:             onDevice,
+		events:               events,
+		scanNow:              make(chan struct{}, 1),
+		methods:              map[string]bool{},
+		recent:               map[string]time.Time{},
+		verifySlots:          make(chan struct{}, verificationLimit),
+		listInterfaces:       listLANInterfaces,
+		selectScanInterfaces: preferredScanInterfaces,
 	}
 
-	interfaces, interfaceErr := listLANInterfaces()
+	interfaces, interfaceErr := service.currentLANInterfaces()
+	if interfaceErr == nil {
+		service.networkSignature = lanInterfacesSignature(interfaces)
+	}
 	mdnsErr := service.startMDNS()
 	udpErr := interfaceErr
 	if interfaceErr == nil {
 		udpErr = service.startUDP(interfaces)
-		scanInterfaces, selectionReason := preferredScanInterfaces(interfaces)
-		log.Printf("event=discovery_scan_interfaces reason=%s eligible=%s selected=%s", selectionReason, formatLANInterfaces(interfaces), formatLANInterfaces(scanInterfaces))
-		if candidates := scanCandidates(scanInterfaces, 254); len(candidates) > 0 {
-			service.methodStarted("subnet-scan")
-			go service.scanLoop(candidates)
-		}
 	}
+	go service.scanLoop()
 
 	if service.server == nil && service.udp == nil && !service.hasHealthyMethod() {
 		cancel()
@@ -108,6 +116,22 @@ func Start(parent context.Context, self model.SelfDevice, port int, onDevice fun
 }
 
 func (s *Service) startMDNS() error {
+	s.networkMu.Lock()
+	defer s.networkMu.Unlock()
+	return s.restartMDNSLocked()
+}
+
+func (s *Service) restartMDNSLocked() error {
+	if s.mdnsCancel != nil {
+		s.mdnsCancel()
+		s.mdnsCancel = nil
+	}
+	if s.server != nil {
+		s.server.Shutdown()
+		s.server = nil
+	}
+	browseCtx, browseCancel := context.WithCancel(s.ctx)
+	s.mdnsCancel = browseCancel
 	var advertiseErr error
 	if s.hostingEnabled() {
 		txt := []string{
@@ -127,7 +151,7 @@ func (s *Service) startMDNS() error {
 	}
 	// Browsing remains useful in client-only mode when the fixed host port is
 	// unavailable. It never requires this device to advertise an endpoint.
-	go s.browseMDNS()
+	go s.browseMDNS(browseCtx)
 	return advertiseErr
 }
 
@@ -137,18 +161,36 @@ func (s *Service) hostingEnabled() bool {
 
 func (s *Service) Close() {
 	s.cancel()
+	s.networkMu.Lock()
+	defer s.networkMu.Unlock()
+	if s.closed {
+		return
+	}
+	s.closed = true
+	if s.mdnsCancel != nil {
+		s.mdnsCancel()
+		s.mdnsCancel = nil
+	}
 	if s.udp != nil {
 		_ = s.udp.packet.Close()
+		s.udp = nil
 	}
 	if s.server != nil {
 		s.server.Shutdown()
+		s.server = nil
 	}
 }
 
 func (s *Service) ScanNow() {
 	s.clearVerificationPort(DefaultLANPort)
-	if s.udp != nil && s.hostingEnabled() {
-		go s.udp.announce("announce")
+	if s.ctx != nil {
+		_, _ = s.refreshNetwork()
+	}
+	s.networkMu.Lock()
+	udp := s.udp
+	s.networkMu.Unlock()
+	if udp != nil && s.hostingEnabled() {
+		go udp.announce("announce")
 	}
 	select {
 	case s.scanNow <- struct{}{}:
@@ -168,14 +210,14 @@ func (s *Service) clearVerificationPort(port int) {
 	}
 }
 
-func (s *Service) browseMDNS() {
-	for s.ctx.Err() == nil {
-		browseCtx, cancel := context.WithCancel(s.ctx)
+func (s *Service) browseMDNS(serviceCtx context.Context) {
+	for serviceCtx.Err() == nil {
+		browseCtx, cancel := context.WithCancel(serviceCtx)
 		resolver, err := zeroconf.NewResolver(nil)
 		if err != nil {
 			cancel()
 			s.methodFailed("mdns", err)
-			if !waitForRetry(s.ctx) {
+			if !waitForRetry(serviceCtx) {
 				return
 			}
 			continue
@@ -184,7 +226,7 @@ func (s *Service) browseMDNS() {
 		if err := resolver.Browse(browseCtx, ServiceType, "local.", entries); err != nil {
 			cancel()
 			s.methodFailed("mdns", err)
-			if !waitForRetry(s.ctx) {
+			if !waitForRetry(serviceCtx) {
 				return
 			}
 			continue
@@ -194,7 +236,7 @@ func (s *Service) browseMDNS() {
 		restart := false
 		for !restart {
 			select {
-			case <-s.ctx.Done():
+			case <-serviceCtx.Done():
 				cancel()
 				return
 			case entry, ok := <-entries:
@@ -216,7 +258,7 @@ func (s *Service) browseMDNS() {
 			}
 		}
 		cancel()
-		if !waitForRetry(s.ctx) {
+		if !waitForRetry(serviceCtx) {
 			return
 		}
 	}
@@ -247,12 +289,16 @@ func (s *Service) methodStarted(method string) {
 
 func (s *Service) methodFailed(method string, err error) {
 	s.methodsMu.Lock()
+	previous, known := s.methods[method]
 	s.methods[method] = false
 	remaining := false
 	for _, healthy := range s.methods {
 		remaining = remaining || healthy
 	}
 	s.methodsMu.Unlock()
+	if known && !previous {
+		return
+	}
 	log.Printf("event=discovery_method_failed method=%s error=%s", method, sanitizeLogValue(err.Error()))
 	if !remaining && s.events.OnMethodError != nil {
 		s.events.OnMethodError(method, err)

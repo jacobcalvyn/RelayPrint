@@ -11,7 +11,6 @@ contextBridge.exposeInMainWorld("relayPrint", {
   setStartupSettings: (enabled: boolean) => ipcRenderer.invoke("app:set-startup-settings", enabled),
   repairStartupSettings: () => ipcRenderer.invoke("app:repair-startup-settings"),
   setZoomFactor: (factor: number) => ipcRenderer.invoke("app:set-zoom-factor", factor),
-  resetLocalNetworkPermission: () => ipcRenderer.invoke("app:reset-local-network-permission"),
   rendererReady: () => ipcRenderer.send("app:renderer-ready"),
   reportRendererError: (report: { message: string; stack?: string; componentStack?: string }) => ipcRenderer.send("app:renderer-error", report),
 });

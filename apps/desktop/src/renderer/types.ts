@@ -125,7 +125,6 @@ declare global {
       setStartupSettings: (enabled: boolean) => Promise<StartupSettings>;
       repairStartupSettings: () => Promise<StartupSettings>;
       setZoomFactor: (factor: number) => Promise<number>;
-      resetLocalNetworkPermission: () => Promise<boolean>;
       rendererReady: () => void;
       reportRendererError: (report: { message: string; stack?: string; componentStack?: string }) => void;
     };

@@ -39,6 +39,9 @@ describe("release packaging", () => {
     expect(desktop.build.mac.hardenedRuntime).toBe(true);
     expect(desktop.build.mac.notarize).toBe(true);
     expect(desktop.build.mac.entitlements).toBe("build/entitlements.mac.plist");
+    expect(desktop.scripts["dist:local:mac"]).toContain("--config.mac.identity=-");
+    expect(desktop.scripts["dist:local:mac"]).toContain("--config.mac.notarize=false");
+    expect(releaseWorkflow).toContain('grep "Identifier=com.relayprint.desktop"');
   });
 
   it("fails release verification without explicit artifacts", () => {

@@ -36,7 +36,7 @@ Discovery advertisements contain device identity and the active RelayPrint port,
 
 The Windows firewall rules apply on Domain, Private, and Public categories because Windows frequently classifies an otherwise valid local Wi-Fi network as Public. The rules remain inbound-only, executable-specific, and restricted to `LocalSubnet`; they do not expose RelayPrint to the internet. TLS protects content from passive observation, but discovery traffic and the initial short-code pairing ceremony still assume a trusted local network.
 
-macOS Local Network access is a per-application TCC decision. RelayPrint can open System Settings or reset its own stored decision so the operating system prompts again, but it cannot approve that prompt or inherit another application's permission. Public macOS builds must use a stable Developer ID signature; local ad-hoc rebuilds can receive a different code identity and may need the in-app reset flow during testing.
+macOS Local Network access is a per-application TCC decision. RelayPrint can open System Settings, but it cannot approve the prompt, inherit another application's permission, or reset the decision to an undetermined state. Public macOS builds must use a stable Developer ID signature; local ad-hoc builds are for development only and may not preserve Local Network identity across upgrades.
 
 ## Print data
 

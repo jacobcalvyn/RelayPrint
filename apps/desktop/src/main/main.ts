@@ -1,6 +1,4 @@
-import { execFile } from "node:child_process";
 import { basename, join } from "node:path";
-import { promisify } from "node:util";
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, powerMonitor, powerSaveBlocker, shell, Tray } from "electron";
 import { AgentClient, type AgentRequest, type AgentRuntimeStatus } from "./agent-client.js";
 import { ensureDesktopPreferences, writeDesktopPreferences, type DesktopPreferences } from "./desktop-preferences.js";
@@ -17,8 +15,6 @@ const logDir = join(app.getPath("userData"), "logs");
 const logger = new FileLogger(join(logDir, "desktop.log"));
 const printBridge = new WindowsPrintBridge(logger, join(app.getPath("userData"), "agent", "spool"));
 const agent = new AgentClient(logger, logDir, () => printBridge.environment(), setAgentRuntimeStatus);
-const execFileAsync = promisify(execFile);
-const relayPrintBundleId = "com.relayprint.desktop";
 const desktopPreferencesPath = join(app.getPath("userData"), "desktop-settings.json");
 const startupArguments = ["--background"];
 let mainWindow: BrowserWindow | null = null;
@@ -591,50 +587,6 @@ ipcMain.handle("app:set-zoom-factor", (event, factor: unknown) => {
   event.sender.setZoomFactor(factor);
   logger.info("interface_scale_changed", { factor });
   return factor;
-});
-
-ipcMain.handle("app:reset-local-network-permission", async (event) => {
-  if (!event.senderFrame || !isTrustedSender(event.senderFrame.url)) {
-    logger.warn("ipc_rejected", { channel: "app:reset-local-network-permission" });
-    throw new Error("Rejected IPC from untrusted sender");
-  }
-  if (process.platform !== "darwin" || !app.isPackaged) {
-    throw new Error("Local Network permission reset is available only in the packaged macOS app");
-  }
-  if (!mainWindow) {
-    throw new Error("RelayPrint window is unavailable");
-  }
-
-  const confirmation = await dialog.showMessageBox(mainWindow, {
-    type: "warning",
-    title: "Reset Local Network access?",
-    message: "RelayPrint will restart and macOS should ask for Local Network access again.",
-    detail: "This resets only RelayPrint's Local Network decision. It does not change Wi-Fi settings or permissions for other apps.",
-    buttons: ["Reset and restart", "Cancel"],
-    defaultId: 1,
-    cancelId: 1,
-    noLink: true,
-  });
-  if (confirmation.response !== 0) {
-    logger.info("local_network_permission_reset_cancelled");
-    return false;
-  }
-
-  logger.info("local_network_permission_reset_requested", { bundleId: relayPrintBundleId });
-  try {
-    await execFileAsync("/usr/bin/tccutil", ["reset", "LocalNetwork", relayPrintBundleId], { timeout: 5_000 });
-  } catch (error) {
-    logger.error("local_network_permission_reset_failed", { error: errorMessage(error) });
-    throw new Error(`macOS could not reset RelayPrint Local Network access: ${errorMessage(error)}`);
-  }
-
-  logger.info("local_network_permission_reset_completed", { bundleId: relayPrintBundleId });
-  const restartTimer = setTimeout(() => {
-    app.relaunch();
-    app.quit();
-  }, 250);
-  restartTimer.unref();
-  return true;
 });
 
 const singleInstanceLock = app.requestSingleInstanceLock();

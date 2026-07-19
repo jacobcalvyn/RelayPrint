@@ -110,6 +110,7 @@ jobs:
           node scripts/verify-release.mjs apps/desktop/release/mac-arm64 apps/desktop/release/RelayPrint-*.dmg apps/desktop/release/RelayPrint-*.zip
           codesign --verify --deep --strict --verbose=2 "apps/desktop/release/mac-arm64/RelayPrint.app"
           codesign -dv --verbose=4 "apps/desktop/release/mac-arm64/RelayPrint.app" 2>&1 | grep "Authority=Developer ID Application"
+          codesign -dv --verbose=4 "apps/desktop/release/mac-arm64/RelayPrint.app" 2>&1 | grep "Identifier=com.relayprint.desktop"
           xcrun stapler validate apps/desktop/release/RelayPrint-*.dmg
       - name: Seal macOS artifact digests
         run: |

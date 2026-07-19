@@ -179,7 +179,7 @@ func (m *Monitor) Check(ctx context.Context) {
 		m.status.Permission = "needs_attention"
 		m.status.PermissionBasis = "multicast-self-test"
 		if platform.requiresDeclaration {
-			m.status.Message = "macOS blocked RelayPrint's Local Network access. Enable RelayPrint in Privacy & Security, or use Reset access if it is already enabled."
+			m.status.Message = "macOS blocked RelayPrint's Local Network access. Open Privacy & Security > Local Network, enable RelayPrint, then check again."
 		} else {
 			m.status.Message = "The multicast access check failed. Allow local network access and check the Wi-Fi configuration."
 		}

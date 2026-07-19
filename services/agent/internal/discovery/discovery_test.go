@@ -108,6 +108,92 @@ func TestSelectScanInterfacesUsesDefaultRouteAddressOnly(t *testing.T) {
 	}
 }
 
+func TestScanPlanUsesCurrentInterfaceAfterAddressChange(t *testing.T) {
+	current := []lanInterface{testLANInterface(t, 4, "Wi-Fi", "192.168.1.139/24")}
+	service := &Service{
+		listInterfaces: func() ([]lanInterface, error) { return current, nil },
+		selectScanInterfaces: func(interfaces []lanInterface) ([]lanInterface, string) {
+			return interfaces, "test"
+		},
+	}
+	interfaces, err := service.currentLANInterfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, firstCandidates, _ := service.buildScanPlan(interfaces)
+	current = []lanInterface{testLANInterface(t, 4, "Wi-Fi", "192.168.110.9/24")}
+	interfaces, err = service.currentLANInterfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, secondCandidates, _ := service.buildScanPlan(interfaces)
+	if len(firstCandidates) != 253 || firstCandidates[0].String() != "192.168.1.1" {
+		t.Fatalf("unexpected first scan plan: count=%d first=%v", len(firstCandidates), firstCandidates[0])
+	}
+	if len(secondCandidates) != 253 || secondCandidates[0].String() != "192.168.110.1" {
+		t.Fatalf("scan plan kept the stale subnet: count=%d first=%v", len(secondCandidates), secondCandidates[0])
+	}
+}
+
+func TestAnnouncementUsesCurrentSourceAddress(t *testing.T) {
+	current := []lanInterface{testLANInterface(t, 4, "Wi-Fi", "192.168.1.139/24")}
+	sources := []string{}
+	service := &Service{methods: map[string]bool{}, self: model.SelfDevice{ID: "self"}, lanPort: DefaultLANPort}
+	udp := &udpDiscovery{
+		service: service,
+		group:   &net.UDPAddr{IP: net.ParseIP(discoveryMulticastAddress), Port: DiscoveryPort},
+		interfaces: func() ([]lanInterface, error) {
+			return current, nil
+		},
+		write: func(candidate lanInterface, _ []byte, _ *net.UDPAddr) error {
+			sources = append(sources, candidate.ip.String())
+			return nil
+		},
+	}
+	udp.announce("announce")
+	current = []lanInterface{testLANInterface(t, 4, "Wi-Fi", "192.168.110.9/24")}
+	udp.announce("announce")
+	if len(sources) != 2 || sources[0] != "192.168.1.139" || sources[1] != "192.168.110.9" {
+		t.Fatalf("announcement retained a stale source address: %#v", sources)
+	}
+}
+
+func TestAnnouncementLoggingIsRateLimitedAndReportsTransitions(t *testing.T) {
+	now := time.Date(2026, 7, 20, 0, 0, 0, 0, time.UTC)
+	health := &announcementHealth{}
+	if logNow, _ := health.record(now, "healthy"); !logNow {
+		t.Fatal("initial announcement state was not logged")
+	}
+	if logNow, _ := health.record(now.Add(time.Second), "healthy"); logNow {
+		t.Fatal("repeated healthy announcement was not suppressed")
+	}
+	if logNow, suppressed := health.record(now.Add(announcementLogInterval), "healthy"); !logNow || suppressed != 1 {
+		t.Fatalf("periodic summary did not report suppressed events: log=%t suppressed=%d", logNow, suppressed)
+	}
+	if logNow, _ := health.record(now.Add(announcementLogInterval+time.Second), "failed"); !logNow {
+		t.Fatal("announcement failure transition was suppressed")
+	}
+}
+
+func TestDiscoveryMethodFailureReportsAggregateOutageOnce(t *testing.T) {
+	failures := 0
+	service := &Service{
+		methods: map[string]bool{"mdns": false, "subnet-scan": false, "udp-multicast": true},
+		events: Events{OnMethodError: func(string, error) {
+			failures++
+		}},
+	}
+	service.methodFailed("udp-multicast", errors.New("source address unavailable"))
+	service.methodFailed("udp-multicast", errors.New("source address unavailable"))
+	if failures != 1 {
+		t.Fatalf("aggregate discovery outage was reported %d times", failures)
+	}
+	service.methodStarted("udp-multicast")
+	if !service.hasHealthyMethod() {
+		t.Fatal("successful announcement did not recover discovery health")
+	}
+}
+
 func TestProbeFailureClassification(t *testing.T) {
 	tests := []struct {
 		err  error
@@ -227,4 +313,13 @@ func TestVerificationSchedulerDoesNotQueueWhenWorkersAreFull(t *testing.T) {
 	if len(service.recent) != 0 {
 		t.Fatal("dropped verification polluted the recent endpoint cache")
 	}
+}
+
+func testLANInterface(t *testing.T, index int, name, cidr string) lanInterface {
+	t.Helper()
+	ip, network, err := net.ParseCIDR(cidr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lanInterface{iface: net.Interface{Index: index, Name: name}, ip: ip.To4(), network: network}
 }

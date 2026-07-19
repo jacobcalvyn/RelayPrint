@@ -26,6 +26,7 @@ import (
 const (
 	discoveryMulticastAddress = "239.255.77.78"
 	routeProbeAddress         = "192.0.2.1:9"
+	announcementLogInterval   = 5 * time.Minute
 )
 
 type lanInterface struct {
@@ -183,13 +184,24 @@ func classifyTransportFailure(err error) string {
 }
 
 type udpDiscovery struct {
-	service    *Service
-	packet     *ipv4.PacketConn
-	group      *net.UDPAddr
-	interfaces []lanInterface
+	service *Service
+	packet  *ipv4.PacketConn
+	group   *net.UDPAddr
+
+	membershipMu sync.Mutex
+	joined       map[int]net.Interface
+	interfaces   func() ([]lanInterface, error)
+	write        func(lanInterface, []byte, *net.UDPAddr) error
+	health       announcementHealth
 }
 
 func (s *Service) startUDP(interfaces []lanInterface) error {
+	s.networkMu.Lock()
+	defer s.networkMu.Unlock()
+	return s.startUDPLocked(interfaces)
+}
+
+func (s *Service) startUDPLocked(interfaces []lanInterface) error {
 	groupIP := net.ParseIP(discoveryMulticastAddress)
 	if groupIP == nil {
 		return errors.New("invalid discovery multicast address")
@@ -200,21 +212,17 @@ func (s *Service) startUDP(interfaces []lanInterface) error {
 	}
 	packet := ipv4.NewPacketConn(listener)
 	group := &net.UDPAddr{IP: groupIP, Port: DiscoveryPort}
-	joined := map[int]bool{}
-	for _, candidate := range interfaces {
-		if joined[candidate.iface.Index] {
-			continue
-		}
-		if err := packet.JoinGroup(&candidate.iface, group); err != nil {
-			log.Printf("event=discovery_multicast_join_failed interface=%s address=%s group=%s error=%s", sanitizeLogValue(candidate.iface.Name), candidate.ip.String(), group.String(), sanitizeLogValue(err.Error()))
-			continue
-		}
-		joined[candidate.iface.Index] = true
-		log.Printf("event=discovery_multicast_joined interface=%s address=%s group=%s", sanitizeLogValue(candidate.iface.Name), candidate.ip.String(), group.String())
+	udp := &udpDiscovery{
+		service:    s,
+		packet:     packet,
+		group:      group,
+		joined:     make(map[int]net.Interface),
+		interfaces: s.refreshNetwork,
+		write:      writeMulticast,
 	}
-	if len(joined) == 0 {
+	if err := udp.replaceInterfaces(interfaces, false); err != nil {
 		_ = packet.Close()
-		return errors.New("no private LAN interface accepted the multicast group")
+		return err
 	}
 	if err := packet.SetMulticastLoopback(true); err != nil {
 		log.Printf("event=discovery_multicast_option_failed option=loopback error=%s", sanitizeLogValue(err.Error()))
@@ -222,11 +230,50 @@ func (s *Service) startUDP(interfaces []lanInterface) error {
 	if err := packet.SetMulticastTTL(1); err != nil {
 		log.Printf("event=discovery_multicast_option_failed option=ttl error=%s", sanitizeLogValue(err.Error()))
 	}
-	s.udp = &udpDiscovery{service: s, packet: packet, group: group, interfaces: interfaces}
+	s.udp = udp
 	s.methodStarted("udp-multicast")
-	go s.udp.readLoop()
+	go udp.readLoop()
 	if s.hostingEnabled() {
-		go s.udp.announceLoop()
+		go udp.announceLoop()
+	}
+	return nil
+}
+
+func (u *udpDiscovery) replaceInterfaces(interfaces []lanInterface, rejoin bool) error {
+	u.membershipMu.Lock()
+	defer u.membershipMu.Unlock()
+	wanted := make(map[int]lanInterface)
+	for _, candidate := range interfaces {
+		if _, exists := wanted[candidate.iface.Index]; !exists {
+			wanted[candidate.iface.Index] = candidate
+		}
+	}
+	for index, iface := range u.joined {
+		if _, keep := wanted[index]; keep && !rejoin {
+			continue
+		}
+		if err := u.packet.LeaveGroup(&iface, u.group); err != nil {
+			log.Printf("event=discovery_multicast_leave_failed interface=%s group=%s error=%s", sanitizeLogValue(iface.Name), u.group.String(), sanitizeLogValue(err.Error()))
+			if candidate, keep := wanted[index]; keep {
+				u.joined[index] = candidate.iface
+			}
+			continue
+		}
+		delete(u.joined, index)
+	}
+	for index, candidate := range wanted {
+		if _, exists := u.joined[index]; exists {
+			continue
+		}
+		if err := u.packet.JoinGroup(&candidate.iface, u.group); err != nil {
+			log.Printf("event=discovery_multicast_join_failed interface=%s address=%s group=%s error=%s", sanitizeLogValue(candidate.iface.Name), candidate.ip.String(), u.group.String(), sanitizeLogValue(err.Error()))
+			continue
+		}
+		u.joined[index] = candidate.iface
+		log.Printf("event=discovery_multicast_joined interface=%s address=%s group=%s", sanitizeLogValue(candidate.iface.Name), candidate.ip.String(), u.group.String())
+	}
+	if len(u.joined) == 0 {
+		return errors.New("no private LAN interface accepted the multicast group")
 	}
 	return nil
 }
@@ -248,26 +295,89 @@ func (u *udpDiscovery) announceLoop() {
 func (u *udpDiscovery) announce(kind string) {
 	payload, err := json.Marshal(u.service.packetFor(kind))
 	if err != nil {
-		log.Printf("event=discovery_announcement_failed reason=encode error=%s", sanitizeLogValue(err.Error()))
+		u.logAnnouncement("failed", 0, 0, err.Error())
+		u.service.methodFailed("udp-multicast", err)
+		return
+	}
+	interfaceSource := u.interfaces
+	if interfaceSource == nil {
+		interfaceSource = u.service.refreshNetwork
+	}
+	interfaces, err := interfaceSource()
+	if err != nil {
+		u.logAnnouncement("failed", 0, 0, err.Error())
+		u.service.methodFailed("udp-multicast", err)
 		return
 	}
 	attempted := map[int]bool{}
 	sent := map[int]bool{}
-	for _, candidate := range u.interfaces {
+	firstError := ""
+	for _, candidate := range interfaces {
 		if attempted[candidate.iface.Index] {
 			continue
 		}
 		attempted[candidate.iface.Index] = true
-		if err := writeMulticast(candidate, payload, u.group); err != nil {
-			log.Printf("event=discovery_announcement_interface_failed stage=write interface=%s address=%s group=%s error=%s", sanitizeLogValue(candidate.iface.Name), candidate.ip.String(), u.group.String(), sanitizeLogValue(err.Error()))
+		writer := u.write
+		if writer == nil {
+			writer = writeMulticast
+		}
+		if err := writer(candidate, payload, u.group); err != nil {
+			if firstError == "" {
+				firstError = fmt.Sprintf("interface=%s address=%s error=%s", sanitizeLogValue(candidate.iface.Name), candidate.ip.String(), sanitizeLogValue(err.Error()))
+			}
 			continue
 		}
 		sent[candidate.iface.Index] = true
 	}
-	log.Printf("event=discovery_announcement_sent interfaces=%d attempted=%d failed=%d group=%s", len(sent), len(attempted), len(attempted)-len(sent), u.group.String())
 	if len(sent) == 0 {
-		log.Printf("event=discovery_announcement_failed reason=no_successful_interfaces attempted=%d group=%s", len(attempted), u.group.String())
+		failure := errors.New("no eligible interface sent a multicast announcement")
+		if firstError != "" {
+			failure = errors.New(firstError)
+		}
+		u.logAnnouncement("failed", len(attempted), 0, failure.Error())
+		u.service.methodFailed("udp-multicast", failure)
+		return
 	}
+	state := "healthy"
+	if len(sent) != len(attempted) {
+		state = "partial"
+	}
+	u.logAnnouncement(state, len(attempted), len(sent), firstError)
+	u.service.methodStarted("udp-multicast")
+}
+
+type announcementHealth struct {
+	mu         sync.Mutex
+	state      string
+	lastLogged time.Time
+	suppressed int
+}
+
+func (h *announcementHealth) record(now time.Time, state string) (bool, int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	changed := h.state != state
+	if changed || h.lastLogged.IsZero() || now.Sub(h.lastLogged) >= announcementLogInterval {
+		suppressed := h.suppressed
+		h.state = state
+		h.lastLogged = now
+		h.suppressed = 0
+		return true, suppressed
+	}
+	h.suppressed++
+	return false, 0
+}
+
+func (u *udpDiscovery) logAnnouncement(state string, attempted, sent int, firstError string) {
+	shouldLog, suppressed := u.health.record(time.Now(), state)
+	if !shouldLog {
+		return
+	}
+	event := "discovery_announcement_sent"
+	if state == "failed" {
+		event = "discovery_announcement_failed"
+	}
+	log.Printf("event=%s status=%s interfaces=%d attempted=%d failed=%d group=%s suppressed=%d error=%s", event, state, sent, attempted, attempted-sent, u.group.String(), suppressed, sanitizeLogValue(firstError))
 }
 
 func writeMulticast(candidate lanInterface, payload []byte, group *net.UDPAddr) error {
@@ -463,6 +573,67 @@ func isPrivateLANIP(ip net.IP) bool {
 	return ip != nil && ip.To4() != nil && !ip.IsLoopback() && !ip.IsUnspecified() && !ip.IsMulticast() && (ip.IsPrivate() || ip.IsLinkLocalUnicast())
 }
 
+func (s *Service) currentLANInterfaces() ([]lanInterface, error) {
+	provider := s.listInterfaces
+	if provider == nil {
+		provider = listLANInterfaces
+	}
+	return provider()
+}
+
+func lanInterfacesSignature(interfaces []lanInterface) string {
+	values := make([]string, 0, len(interfaces))
+	for _, candidate := range interfaces {
+		network := ""
+		if candidate.network != nil {
+			network = candidate.network.String()
+		}
+		values = append(values, fmt.Sprintf("%d/%s/%s", candidate.iface.Index, candidate.ip.String(), network))
+	}
+	sort.Strings(values)
+	return strings.Join(values, ",")
+}
+
+func (s *Service) refreshNetwork() ([]lanInterface, error) {
+	interfaces, err := s.currentLANInterfaces()
+	if err != nil {
+		return nil, err
+	}
+	signature := lanInterfacesSignature(interfaces)
+	s.networkMu.Lock()
+	if s.closed || (s.ctx != nil && s.ctx.Err() != nil) {
+		s.networkMu.Unlock()
+		return nil, context.Canceled
+	}
+	previous := s.networkSignature
+	changed := signature != previous
+	if changed {
+		s.networkSignature = signature
+	}
+	var udpErr error
+	if s.udp == nil {
+		udpErr = s.startUDPLocked(interfaces)
+	} else {
+		udpErr = s.udp.replaceInterfaces(interfaces, changed)
+	}
+	var mdnsErr error
+	if changed {
+		mdnsErr = s.restartMDNSLocked()
+	}
+	s.networkMu.Unlock()
+	if changed {
+		log.Printf("event=discovery_network_changed previous=%s current=%s", sanitizeLogValue(previous), sanitizeLogValue(signature))
+	}
+	if udpErr != nil {
+		s.methodFailed("udp-multicast", udpErr)
+		log.Printf("event=discovery_method_unavailable method=udp-multicast error=%s", sanitizeLogValue(udpErr.Error()))
+	}
+	if mdnsErr != nil {
+		log.Printf("event=discovery_method_unavailable method=mdns error=%s", sanitizeLogValue(mdnsErr.Error()))
+	}
+	return interfaces, nil
+}
+
 func listLANInterfaces() ([]lanInterface, error) {
 	interfaces, err := net.Interfaces()
 	if err != nil {
@@ -600,7 +771,7 @@ func boundedSubnetHosts(localIP net.IP, originalMask net.IPMask) []net.IP {
 	return result
 }
 
-func (s *Service) scanLoop(candidates []net.IP) {
+func (s *Service) scanLoop() {
 	initial := time.NewTimer(2500 * time.Millisecond)
 	defer initial.Stop()
 	initialTick := initial.C
@@ -611,14 +782,48 @@ func (s *Service) scanLoop(candidates []net.IP) {
 		case <-s.ctx.Done():
 			return
 		case <-initialTick:
-			s.scanSubnet(candidates)
+			s.scanCurrentSubnet()
 			initialTick = nil
 		case <-ticker.C:
-			s.scanSubnet(candidates)
+			s.scanCurrentSubnet()
 		case <-s.scanNow:
-			s.scanSubnet(candidates)
+			s.scanCurrentSubnet()
 		}
 	}
+}
+
+func (s *Service) scanCurrentSubnet() {
+	interfaces, err := s.refreshNetwork()
+	if err != nil {
+		s.methodFailed("subnet-scan", err)
+		return
+	}
+	scanInterfaces, candidates, selectionReason := s.buildScanPlan(interfaces)
+	planSignature := selectionReason + "|" + lanInterfacesSignature(interfaces) + "|" + lanInterfacesSignature(scanInterfaces)
+	s.scanPlanMu.Lock()
+	planChanged := s.scanPlanSignature != planSignature
+	if planChanged {
+		s.scanPlanSignature = planSignature
+	}
+	s.scanPlanMu.Unlock()
+	if planChanged {
+		log.Printf("event=discovery_scan_interfaces reason=%s eligible=%s selected=%s", selectionReason, formatLANInterfaces(interfaces), formatLANInterfaces(scanInterfaces))
+	}
+	if len(candidates) == 0 {
+		s.methodFailed("subnet-scan", errors.New("no eligible private subnet scan candidates"))
+		return
+	}
+	s.methodStarted("subnet-scan")
+	s.scanSubnet(candidates)
+}
+
+func (s *Service) buildScanPlan(interfaces []lanInterface) ([]lanInterface, []net.IP, string) {
+	selector := s.selectScanInterfaces
+	if selector == nil {
+		selector = preferredScanInterfaces
+	}
+	scanInterfaces, selectionReason := selector(interfaces)
+	return scanInterfaces, scanCandidates(scanInterfaces, 254), selectionReason
 }
 
 func (s *Service) scanSubnet(candidates []net.IP) {
