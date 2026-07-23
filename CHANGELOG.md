@@ -8,6 +8,9 @@ All notable user-visible changes to RelayPrint will be documented in this file. 
 
 - macOS Local Network recovery now opens the operating-system privacy settings instead of invoking an unsupported `tccutil` reset, and local test packages receive a valid ad-hoc application signature.
 - LAN discovery now rebuilds its UDP, mDNS, and bounded subnet-scan plan when the active interface address changes, reports aggregate discovery outages accurately, and rate-limits repeated announcement diagnostics.
+- Remote printer installation now translates secure `ipps://` capability URIs returned over pinned HTTPS into the stable loopback queue URI, while rejecting partial or unencodable IPP responses.
+- Remote print jobs now preserve the host driver's media size, orientation, color, duplex, and resolution profile through IPP, durable queue storage, and the native Windows or CUPS submission path.
+- Windows printing no longer combines Electron's mutually exclusive custom and default page-size options, and newly failed jobs remain visible until the user opens print history or dismisses the alert.
 
 ## [0.2.0-alpha.1] - 2026-07-18
 

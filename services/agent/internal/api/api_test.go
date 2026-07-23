@@ -232,9 +232,9 @@ func (m *mockSystem) RemoveRemote(name string) error {
 	m.removedName = name
 	return nil
 }
-func (m *mockSystem) IsInstalled(string) (bool, error)          { return true, nil }
-func (m *mockSystem) OpenPrinterSettings() error                { m.settingsOpen = true; return nil }
-func (m *mockSystem) Print(string, string, int) (string, error) { return "", nil }
+func (m *mockSystem) IsInstalled(string) (bool, error)                             { return true, nil }
+func (m *mockSystem) OpenPrinterSettings() error                                   { m.settingsOpen = true; return nil }
+func (m *mockSystem) Print(string, string, int, model.PrintTicket) (string, error) { return "", nil }
 func (m *mockSystem) JobStatus(string, string) (platform.JobState, error) {
 	return platform.JobState{Status: "completed"}, nil
 }
@@ -718,18 +718,19 @@ func TestLocalIPPProxyKeepsCapabilityOutOfQueueURL(t *testing.T) {
 		if request.URL.Path != "/ipp/printer_proxy/sensitive-capability" {
 			t.Fatalf("proxy used unexpected host path: %s", request.URL.Path)
 		}
-		upstreamURI := "https://192.168.1.30:53843/ipp/printer_proxy/sensitive-capability"
+		upstreamTransportURI := "https://192.168.1.30:53843/ipp/printer_proxy/sensitive-capability"
+		upstreamPrinterURI := "ipps://192.168.1.30:53843/ipp/printer_proxy/sensitive-capability"
 		response := goipp.NewResponse(goipp.DefaultVersion, goipp.StatusOk, 7)
 		response.Operation = goipp.Attributes{
 			goipp.MakeAttr("attributes-charset", goipp.TagCharset, goipp.String("utf-8")),
 			goipp.MakeAttr("attributes-natural-language", goipp.TagLanguage, goipp.String("en")),
 		}
 		response.Printer = goipp.Attributes{
-			goipp.MakeAttr("printer-uri-supported", goipp.TagURI, goipp.String(upstreamURI)),
-			goipp.MakeAttr("printer-icons", goipp.TagURI, goipp.String(upstreamURI+"/icon.png")),
+			goipp.MakeAttr("printer-uri-supported", goipp.TagURI, goipp.String(upstreamPrinterURI)),
+			goipp.MakeAttr("printer-icons", goipp.TagURI, goipp.String(upstreamTransportURI+"/icon.png")),
 		}
 		response.Job = goipp.Attributes{
-			goipp.MakeAttr("job-uri", goipp.TagURI, goipp.String(upstreamURI+"/jobs/19")),
+			goipp.MakeAttr("job-uri", goipp.TagURI, goipp.String(upstreamPrinterURI+"/jobs/19")),
 		}
 		w.Header().Set("Content-Type", "application/ipp")
 		if err := response.Encode(w); err != nil {
@@ -764,6 +765,39 @@ func TestLocalIPPProxyKeepsCapabilityOutOfQueueURL(t *testing.T) {
 	}
 }
 
+func TestSanitizeIPPProxyResponseRewritesSecurePrinterScheme(t *testing.T) {
+	upstreamTransportURI := "https://192.168.1.30:53843/ipp/printer_proxy/sensitive-capability"
+	upstreamPrinterURI := "ipps://192.168.1.30:53843/ipp/printer_proxy/sensitive-capability"
+	localURI := "ipp://127.0.0.1:53845/ipp-bridge/host_proxy/printer_proxy"
+	response := goipp.NewResponse(goipp.DefaultVersion, goipp.StatusOk, 19)
+	response.Operation = goipp.Attributes{
+		goipp.MakeAttr("attributes-charset", goipp.TagCharset, goipp.String("utf-8")),
+		goipp.MakeAttr("attributes-natural-language", goipp.TagLanguage, goipp.String("en")),
+	}
+	response.Printer = goipp.Attributes{
+		goipp.MakeAttr("printer-uri-supported", goipp.TagURI, goipp.String(upstreamPrinterURI)),
+	}
+	encoded, err := response.EncodeBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sanitized, err := sanitizeIPPProxyResponse(encoded, upstreamTransportURI, localURI, "sensitive-capability")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(sanitized, []byte("sensitive-capability")) {
+		t.Fatal("secure IPP URI retained the remote capability")
+	}
+	decoded := &goipp.Message{}
+	if err := decoded.DecodeBytes(sanitized); err != nil {
+		t.Fatal(err)
+	}
+	if got := decoded.Printer[0].Values[0].V.String(); got != localURI {
+		t.Fatalf("secure IPP URI was not rewritten: %q", got)
+	}
+}
+
 func TestLocalIPPProxyRejectsUntranslatedCapability(t *testing.T) {
 	response := goipp.NewResponse(goipp.DefaultVersion, goipp.StatusOk, 11)
 	response.Operation = goipp.Attributes{
@@ -774,13 +808,17 @@ func TestLocalIPPProxyRejectsUntranslatedCapability(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sanitizeIPPProxyResponse(
+	_, err = sanitizeIPPProxyResponse(
 		encoded,
 		"https://192.168.1.30:53843/ipp/printer_proxy/sensitive-capability",
 		"ipp://127.0.0.1:53845/ipp-bridge/host_proxy/printer_proxy",
 		"sensitive-capability",
-	); err == nil {
+	)
+	if err == nil {
 		t.Fatal("IPP response with an untranslated capability was accepted")
+	}
+	if !errors.Is(err, errIPPProxyCapability) || ippProxyFailureStage(err) != "capability" {
+		t.Fatalf("capability failure was not classified safely: %v", err)
 	}
 }
 

@@ -29,14 +29,29 @@ const (
 type windowsSystem struct{}
 
 type windowsPrinter struct {
+	Name                 string         `json:"Name"`
+	PrinterStatus        int            `json:"PrinterStatus"`
+	Media                []windowsMedia `json:"Media"`
+	DefaultMediaName     string         `json:"DefaultMediaName"`
+	Color                bool           `json:"Color"`
+	DefaultColor         bool           `json:"DefaultColor"`
+	Duplex               bool           `json:"Duplex"`
+	DefaultDuplex        string         `json:"DefaultDuplex"`
+	ResolutionsDPI       []int          `json:"ResolutionsDpi"`
+	DefaultResolutionDPI int            `json:"DefaultResolutionDpi"`
+}
+
+type windowsMedia struct {
 	Name          string `json:"Name"`
-	PrinterStatus int    `json:"PrinterStatus"`
+	WidthMicrons  int    `json:"WidthMicrons"`
+	HeightMicrons int    `json:"HeightMicrons"`
 }
 
 type printBridgeRequest struct {
-	PrinterName string `json:"printerName"`
-	FilePath    string `json:"filePath"`
-	Copies      int    `json:"copies"`
+	PrinterName string            `json:"printerName"`
+	FilePath    string            `json:"filePath"`
+	Copies      int               `json:"copies"`
+	Ticket      model.PrintTicket `json:"ticket"`
 }
 
 type printBridgeResponse struct {
@@ -69,7 +84,7 @@ func psLiteral(value string) string {
 }
 
 func (windowsSystem) ListPrinters(deviceID string) ([]model.Printer, error) {
-	out, err := runPowerShell(`Get-CimInstance Win32_Printer | Select-Object Name,PrinterStatus | ConvertTo-Json -Compress`)
+	out, err := runPowerShell(`Add-Type -AssemblyName System.Drawing; $items = @(Get-CimInstance Win32_Printer | ForEach-Object { $printer = $_; $settings = New-Object System.Drawing.Printing.PrinterSettings; $settings.PrinterName = $printer.Name; $media = @(); $resolutions = @(); $defaultMedia = ''; $defaultColor = $false; $defaultDuplex = 'Simplex'; $defaultResolution = 0; if ($settings.IsValid) { $media = @($settings.PaperSizes | Select-Object -First 128 | ForEach-Object { @{ Name = [string]$_.PaperName; WidthMicrons = [int]($_.Width * 254); HeightMicrons = [int]($_.Height * 254) } }); $resolutions = @($settings.PrinterResolutions | Where-Object { $_.X -gt 0 -and $_.X -eq $_.Y } | ForEach-Object { [int]$_.X } | Select-Object -Unique -First 32); $defaults = $settings.DefaultPageSettings; if ($null -ne $defaults.PaperSize) { $defaultMedia = [string]$defaults.PaperSize.PaperName }; $defaultColor = [bool]$defaults.Color; if ($null -ne $defaults.PrinterResolution -and $defaults.PrinterResolution.X -gt 0 -and $defaults.PrinterResolution.X -eq $defaults.PrinterResolution.Y) { $defaultResolution = [int]$defaults.PrinterResolution.X }; $defaultDuplex = [string]$settings.Duplex }; @{ Name = [string]$printer.Name; PrinterStatus = [int]$printer.PrinterStatus; Media = $media; DefaultMediaName = $defaultMedia; Color = [bool]$settings.SupportsColor; DefaultColor = $defaultColor; Duplex = [bool]$settings.CanDuplex; DefaultDuplex = $defaultDuplex; ResolutionsDpi = $resolutions; DefaultResolutionDpi = $defaultResolution } }); $items | ConvertTo-Json -Depth 5 -Compress`)
 	if err != nil {
 		return nil, fmt.Errorf("enumerate printers: %s", strings.TrimSpace(string(out)))
 	}
@@ -102,10 +117,57 @@ func (windowsSystem) ListPrinters(deviceID string) ([]model.Printer, error) {
 			DisplayName:  printer.Name,
 			Status:       status,
 			Capabilities: []string{"System driver"},
+			PrintProfile: windowsPrinterProfile(printer),
 		})
 	}
 	store.SortPrinters(items)
 	return items, nil
+}
+
+func windowsPrinterProfile(printer windowsPrinter) model.PrinterPrintProfile {
+	profile := model.PrinterPrintProfile{}
+	defaultMedia := model.MediaSize{}
+	for _, candidate := range printer.Media {
+		media, ok := canonicalMediaSize(candidate.Name, candidate.WidthMicrons, candidate.HeightMicrons)
+		if !ok || hasMediaDimensions(profile.Media, media) {
+			continue
+		}
+		profile.Media = append(profile.Media, media)
+		if strings.EqualFold(candidate.Name, printer.DefaultMediaName) {
+			defaultMedia = media
+		}
+	}
+	if defaultMedia.Name != "" {
+		profile.DefaultMedia = defaultMedia.Name
+	}
+	profile.ColorModes = []string{"monochrome"}
+	profile.DefaultColorMode = "monochrome"
+	if printer.Color {
+		profile.ColorModes = append(profile.ColorModes, "color")
+		if printer.DefaultColor {
+			profile.DefaultColorMode = "color"
+		}
+	}
+	profile.Sides = []string{"one-sided"}
+	profile.DefaultSides = "one-sided"
+	if printer.Duplex {
+		profile.Sides = append(profile.Sides, "two-sided-long-edge", "two-sided-short-edge")
+		switch strings.ToLower(printer.DefaultDuplex) {
+		case "vertical", "two-sided-long-edge", "longedge":
+			profile.DefaultSides = "two-sided-long-edge"
+		case "horizontal", "two-sided-short-edge", "shortedge":
+			profile.DefaultSides = "two-sided-short-edge"
+		}
+	}
+	for _, dpi := range printer.ResolutionsDPI {
+		if dpi >= 72 && dpi <= 2400 && !containsResolution(profile.ResolutionsDPI, dpi) {
+			profile.ResolutionsDPI = append(profile.ResolutionsDPI, dpi)
+		}
+	}
+	if containsResolution(profile.ResolutionsDPI, printer.DefaultResolutionDPI) {
+		profile.DefaultResolutionDPI = printer.DefaultResolutionDPI
+	}
+	return profile
 }
 
 func (windowsSystem) RemoveRemote(systemName string) error {
@@ -185,7 +247,7 @@ func (windowsSystem) ReconfigureRemote(systemName, displayName, previousIPPURI, 
 	return nil
 }
 
-func (windowsSystem) Print(systemName, filePath string, copies int) (string, error) {
+func (windowsSystem) Print(systemName, filePath string, copies int, ticket model.PrintTicket) (string, error) {
 	if copies != 1 {
 		return "", errors.New("Windows printing currently supports one copy per submitted job")
 	}
@@ -207,7 +269,7 @@ func (windowsSystem) Print(systemName, filePath string, copies int) (string, err
 	nativeJob := make(chan uint32, 1)
 	go detectNewWindowsPrintJob(detectorContext, systemName, before, nativeJob)
 
-	payload, err := json.Marshal(printBridgeRequest{PrinterName: systemName, FilePath: filePath, Copies: copies})
+	payload, err := json.Marshal(printBridgeRequest{PrinterName: systemName, FilePath: filePath, Copies: copies, Ticket: ticket})
 	if err != nil {
 		return "", err
 	}

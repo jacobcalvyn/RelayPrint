@@ -20,6 +20,7 @@ import (
 
 type mockSystem struct {
 	printed chan []byte
+	tickets chan model.PrintTicket
 }
 
 func (m *mockSystem) ListPrinters(string) ([]model.Printer, error)           { return nil, nil }
@@ -32,21 +33,25 @@ func (m *mockSystem) Cancel(string, string) error                            { r
 func (m *mockSystem) JobStatus(string, string) (platform.JobState, error) {
 	return platform.JobState{Status: "completed"}, nil
 }
-func (m *mockSystem) Print(_ string, path string, _ int) (string, error) {
+func (m *mockSystem) Print(_ string, path string, _ int, ticket model.PrintTicket) (string, error) {
 	data, err := os.ReadFile(path)
 	if err == nil {
 		m.printed <- data
+		if m.tickets != nil {
+			m.tickets <- ticket
+		}
 	}
 	return "native-test", err
 }
 
 type testIPP struct {
-	handler   http.Handler
-	store     *store.Store
-	self      model.SelfDevice
-	printer   model.Printer
-	token     string
-	printData chan []byte
+	handler      http.Handler
+	store        *store.Store
+	self         model.SelfDevice
+	printer      model.Printer
+	token        string
+	printData    chan []byte
+	printTickets chan model.PrintTicket
 }
 
 func setupIPP(t *testing.T) testIPP {
@@ -60,7 +65,19 @@ func setupIPP(t *testing.T) testIPP {
 	if err != nil {
 		t.Fatal(err)
 	}
-	printer := model.Printer{ID: store.StablePrinterID(self.ID, "Canon_G3010"), SystemName: "Canon_G3010", DisplayName: "Canon G3010", Status: "ready", Capabilities: []string{"Color", "A4", "Duplex"}}
+	printer := model.Printer{
+		ID: store.StablePrinterID(self.ID, "Canon_G3010"), SystemName: "Canon_G3010", DisplayName: "Canon G3010", Status: "ready",
+		Capabilities: []string{"Color", "A4", "Duplex"},
+		PrintProfile: model.PrinterPrintProfile{
+			Media: []model.MediaSize{
+				{Name: "iso_a4_210x297mm", WidthMicrons: 210000, HeightMicrons: 297000},
+				{Name: "om_100x150mm_100x150mm", WidthMicrons: 100000, HeightMicrons: 150000},
+			},
+			DefaultMedia: "iso_a4_210x297mm", ColorModes: []string{"monochrome", "color"}, DefaultColorMode: "color",
+			Sides: []string{"one-sided", "two-sided-long-edge", "two-sided-short-edge"}, DefaultSides: "one-sided",
+			ResolutionsDPI: []int{203, 300}, DefaultResolutionDPI: 300,
+		},
+	}
 	if err := dataStore.ReplaceLocalPrinters(self, []model.Printer{printer}); err != nil {
 		t.Fatal(err)
 	}
@@ -72,13 +89,14 @@ func setupIPP(t *testing.T) testIPP {
 		t.Fatal(err)
 	}
 	printData := make(chan []byte, 1)
-	server, err := New(dataStore, &mockSystem{printed: printData}, self, filepath.Join(t.TempDir(), "spool"))
+	printTickets := make(chan model.PrintTicket, 1)
+	server, err := New(dataStore, &mockSystem{printed: printData, tickets: printTickets}, self, filepath.Join(t.TempDir(), "spool"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
 	mux.Handle("POST /ipp/{printerID}/{token}", server)
-	return testIPP{handler: mux, store: dataStore, self: self, printer: printer, token: token, printData: printData}
+	return testIPP{handler: mux, store: dataStore, self: self, printer: printer, token: token, printData: printData, printTickets: printTickets}
 }
 
 func TestGetPrinterAttributes(t *testing.T) {
@@ -126,13 +144,31 @@ func TestGetPrinterAttributes(t *testing.T) {
 	}
 }
 
+func TestWriteResponseDoesNotReturnPartialIPPWhenEncodingFails(t *testing.T) {
+	response := goipp.NewResponse(goipp.DefaultVersion, goipp.StatusOk, 91)
+	response.Operation = goipp.Attributes{
+		goipp.MakeAttr("attributes-charset", goipp.TagCharset, goipp.String("utf-8")),
+	}
+	response.Printer = goipp.Attributes{
+		goipp.MakeAttr("broken-integer", goipp.TagInteger, goipp.String("not-an-integer")),
+	}
+	recorder := httptest.NewRecorder()
+	(&Server{}).writeResponse(recorder, response)
+	if recorder.Code != http.StatusInternalServerError {
+		t.Fatalf("encoding failure returned status %d with a partial IPP body", recorder.Code)
+	}
+	if strings.EqualFold(recorder.Header().Get("Content-Type"), goipp.ContentType) {
+		t.Fatal("encoding failure was mislabeled as a valid IPP response")
+	}
+}
+
 func TestValidateJobRejectsOptionsThatCannotReachHostDriver(t *testing.T) {
 	fixture := setupIPP(t)
 	request := goipp.NewRequest(goipp.DefaultVersion, goipp.OpValidateJob, 43)
 	request.Operation.Add(goipp.MakeAttr("attributes-charset", goipp.TagCharset, goipp.String("utf-8")))
 	request.Operation.Add(goipp.MakeAttr("attributes-natural-language", goipp.TagLanguage, goipp.String("en")))
 	request.Operation.Add(goipp.MakeAttr("document-format", goipp.TagMimeType, goipp.String("application/pdf")))
-	request.Job.Add(goipp.MakeAttr("sides", goipp.TagKeyword, goipp.String("two-sided-long-edge")))
+	request.Job.Add(goipp.MakeAttr("page-ranges", goipp.TagRange, goipp.Range{Lower: 1, Upper: 1}))
 	payload, err := request.EncodeBytes()
 	if err != nil {
 		t.Fatal(err)
@@ -147,7 +183,7 @@ func TestValidateJobRejectsOptionsThatCannotReachHostDriver(t *testing.T) {
 		t.Fatal(err)
 	}
 	if goipp.Status(response.Code) != goipp.StatusErrorAttributesOrValues {
-		t.Fatalf("unsupported duplex request was accepted: %s", goipp.Status(response.Code))
+		t.Fatalf("unsupported page range was accepted: %s", goipp.Status(response.Code))
 	}
 }
 
@@ -276,6 +312,17 @@ func TestPrintJobSpoolsAndTracksDocument(t *testing.T) {
 	request.Operation.Add(goipp.MakeAttr("requesting-user-name", goipp.TagName, goipp.String("Alex")))
 	request.Operation.Add(goipp.MakeAttr("job-name", goipp.TagName, goipp.String("invoice.pdf")))
 	request.Operation.Add(goipp.MakeAttr("document-format", goipp.TagMimeType, goipp.String("application/pdf")))
+	request.Job.Add(goipp.MakeAttrCollection("media-col",
+		goipp.MakeAttr("media-size-name", goipp.TagKeyword, goipp.String("om_100x150mm_100x150mm")),
+		goipp.MakeAttrCollection("media-size",
+			goipp.MakeAttr("x-dimension", goipp.TagInteger, goipp.Integer(10000)),
+			goipp.MakeAttr("y-dimension", goipp.TagInteger, goipp.Integer(15000)),
+		),
+	))
+	request.Job.Add(goipp.MakeAttr("orientation-requested", goipp.TagEnum, goipp.Integer(4)))
+	request.Job.Add(goipp.MakeAttr("sides", goipp.TagKeyword, goipp.String("two-sided-long-edge")))
+	request.Job.Add(goipp.MakeAttr("print-color-mode", goipp.TagKeyword, goipp.String("monochrome")))
+	request.Job.Add(goipp.MakeAttr("printer-resolution", goipp.TagResolution, goipp.Resolution{Xres: 300, Yres: 300, Units: goipp.UnitsDpi}))
 	payload, err := request.EncodeBytes()
 	if err != nil {
 		t.Fatal(err)
@@ -300,6 +347,14 @@ func TestPrintJobSpoolsAndTracksDocument(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("print adapter was not called")
+	}
+	select {
+	case ticket := <-fixture.printTickets:
+		if ticket.MediaName != "om_100x150mm_100x150mm" || ticket.WidthMicrons != 100000 || ticket.HeightMicrons != 150000 || ticket.Orientation != 4 || ticket.Sides != "two-sided-long-edge" || ticket.ColorMode != "monochrome" || ticket.ResolutionDPI != 300 {
+			t.Fatalf("print ticket was not preserved: %#v", ticket)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("print ticket was not forwarded")
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for {

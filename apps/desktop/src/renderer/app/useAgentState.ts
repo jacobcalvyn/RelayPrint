@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { agentRequest } from "../api";
 import { userFacingError } from "../format";
 import type { AgentRequest, AgentState, Job } from "../types";
+import { newestUnseenFailedJob } from "../view-model";
 
 const normalPollDelay = 4_000;
 const failedPollDelay = 12_000;
@@ -37,9 +38,22 @@ export function useAgentState() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [toast, setToast] = useState("");
+  const [failedJob, setFailedJob] = useState<Job | null>(null);
   const [cancellingJobId, setCancellingJobId] = useState("");
   const requestSequence = useRef(0);
   const inFlight = useRef<Promise<boolean> | null>(null);
+  const stateInitialized = useRef(false);
+  const seenFailedJobIds = useRef(new Set<string>());
+
+  const acceptState = useCallback((next: AgentState) => {
+    const newlyFailed = newestUnseenFailedJob(next.jobs, seenFailedJobIds.current);
+    for (const job of next.jobs) {
+      if (job.status === "failed") seenFailedJobIds.current.add(job.id);
+    }
+    if (stateInitialized.current && newlyFailed) setFailedJob(newlyFailed);
+    stateInitialized.current = true;
+    setState(next);
+  }, []);
 
   const loadState = useCallback((silent = false, force = false): Promise<boolean> => {
     if (!force && inFlight.current) return inFlight.current;
@@ -48,7 +62,7 @@ export function useAgentState() {
     const pending = agentRequest({ path: "/v1/state" })
       .then((next) => {
         if (sequence === requestSequence.current) {
-          setState(next);
+          acceptState(next);
           setError("");
         }
         return true;
@@ -65,7 +79,7 @@ export function useAgentState() {
       });
     inFlight.current = pending;
     return pending;
-  }, []);
+  }, [acceptState]);
 
   useEffect(() => {
     let stopped = false;
@@ -102,7 +116,7 @@ export function useAgentState() {
     try {
       const next = await agentRequest(request);
       if (sequence === requestSequence.current) {
-        setState(next);
+        acceptState(next);
         setToast(successMessage);
         setError("");
       }
@@ -113,7 +127,7 @@ export function useAgentState() {
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [acceptState]);
 
   const cancelJob = useCallback(async (job: Job) => {
     setCancellingJobId(job.id);
@@ -122,7 +136,7 @@ export function useAgentState() {
       await agentRequest({ path: `/v1/printers/${job.printerId}/jobs/${job.id}/cancel`, method: "POST" });
       const next = await agentRequest({ path: "/v1/state" });
       if (sequence === requestSequence.current) {
-        setState(next);
+        acceptState(next);
         setToast("Print job cancelled");
         setError("");
       }
@@ -134,7 +148,7 @@ export function useAgentState() {
     } finally {
       setCancellingJobId((current) => current === job.id ? "" : current);
     }
-  }, [loadState]);
+  }, [acceptState, loadState]);
 
   const reportError = useCallback((message: string) => setError(message), []);
 
@@ -144,11 +158,13 @@ export function useAgentState() {
     busy,
     error,
     toast,
+    failedJob,
     cancellingJobId,
     runAction,
     cancelJob,
     refresh: () => loadState(false, true),
     dismissError: () => setError(""),
+    dismissFailedJob: () => setFailedJob(null),
     reportError,
   };
 }

@@ -216,6 +216,12 @@ nav { display: flex; flex-direction: column; gap: 3px; }
 .error-banner { display: flex; align-items: center; gap: 9px; margin: 12px 30px 0; padding: 11px 13px; border: 1px solid var(--red-border); border-radius: 8px; color: var(--red-text); background: var(--red-soft); font-size: var(--font-body); }
 .error-banner span { flex: 1; }
 .error-banner button { display: grid; place-items: center; border: 0; color: inherit; background: none; cursor: pointer; }
+.job-alert-banner { display: flex; align-items: center; gap: 10px; margin: 12px 30px 0; padding: 9px 11px 9px 13px; border: 1px solid var(--line-strong); border-radius: 8px; color: var(--amber-text); background: var(--amber-soft); }
+.job-alert-banner > span { min-width: 0; flex: 1; display: flex; flex-direction: column; }
+.job-alert-banner strong { color: var(--text-strong); font-size: var(--font-body); }
+.job-alert-banner small { overflow: hidden; color: var(--text-subtle); font-size: var(--font-small); text-overflow: ellipsis; white-space: nowrap; }
+.job-alert-banner .text-button { flex: none; color: var(--amber-text); }
+.job-alert-banner .icon-button { flex: none; min-height: 32px; }
 
 .split-workspace { height: 100%; display: grid; grid-template-columns: minmax(360px, 430px) minmax(480px, 1fr); }
 .list-pane { min-width: 0; padding: 21px 17px 30px 30px; border-right: 1px solid var(--line); overflow-y: auto; }

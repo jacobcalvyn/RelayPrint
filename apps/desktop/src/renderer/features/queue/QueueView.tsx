@@ -1,12 +1,10 @@
-import { useState } from "react";
 import { Clipboard, LoaderCircle, X } from "lucide-react";
 import { EmptyState } from "../../components/Entity";
 import { formatRelativeTime, statusLabel } from "../../format";
 import type { Job, Printer } from "../../types";
 import { filterQueueJobs, isActiveJob, queueEmptyState, type QueueFilter } from "../../view-model";
 
-export function QueueView({ jobs, printers, selfId, busy, cancellingJobId, cancelJob }: { jobs: Job[]; printers: Printer[]; selfId: string; busy: boolean; cancellingJobId: string; cancelJob: (job: Job) => Promise<void> }) {
-  const [filter, setFilter] = useState<QueueFilter>("active");
+export function QueueView({ jobs, printers, selfId, busy, cancellingJobId, filter, setFilter, cancelJob }: { jobs: Job[]; printers: Printer[]; selfId: string; busy: boolean; cancellingJobId: string; filter: QueueFilter; setFilter: (filter: QueueFilter) => void; cancelJob: (job: Job) => Promise<void> }) {
   const visible = filterQueueJobs(jobs, filter, selfId);
   const printerCount = new Set(visible.map((job) => job.printerId)).size;
   const empty = queueEmptyState(filter);

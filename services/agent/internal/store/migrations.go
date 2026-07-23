@@ -16,6 +16,7 @@ var schemaMigrations = []schemaMigration{
 	{version: 1, apply: createCurrentSchema},
 	{version: 2, apply: addLegacyColumns},
 	{version: 3, apply: normalizeLegacyState},
+	{version: 4, apply: addPrintProfileColumns},
 }
 
 func (s *Store) migrate() error {
@@ -87,6 +88,7 @@ CREATE TABLE IF NOT EXISTS printers (
   shared INTEGER NOT NULL DEFAULT 0,
   is_default INTEGER NOT NULL DEFAULT 0,
   capabilities TEXT NOT NULL DEFAULT '[]',
+  print_profile TEXT NOT NULL DEFAULT '{}',
   updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS devices (
@@ -116,6 +118,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   position INTEGER NOT NULL,
   pages INTEGER NOT NULL DEFAULT 0,
   copies INTEGER NOT NULL DEFAULT 1,
+  print_ticket TEXT NOT NULL DEFAULT '{}',
   submitted_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   error TEXT NOT NULL DEFAULT ''
@@ -144,6 +147,31 @@ CREATE INDEX IF NOT EXISTS idx_jobs_printer_status ON jobs(printer_id, status, s
 `
 	_, err := tx.Exec(schema)
 	return err
+}
+
+func addPrintProfileColumns(tx *sql.Tx) error {
+	columns := []struct {
+		table      string
+		name       string
+		definition string
+	}{
+		{table: "printers", name: "print_profile", definition: "TEXT NOT NULL DEFAULT '{}'"},
+		{table: "jobs", name: "print_ticket", definition: "TEXT NOT NULL DEFAULT '{}'"},
+	}
+	for _, column := range columns {
+		exists, err := columnExists(tx, column.table, column.name)
+		if err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+		query := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", column.table, column.name, column.definition)
+		if _, err := tx.Exec(query); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func addLegacyColumns(tx *sql.Tx) error {

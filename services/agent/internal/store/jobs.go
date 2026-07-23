@@ -3,6 +3,7 @@ package store
 import (
 	"crypto/subtle"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -61,9 +62,13 @@ func (s *Store) createJob(job model.Job, maxActive int, token string, authorized
 	var position int
 	_ = tx.QueryRow(`SELECT COUNT(*) + 1 FROM jobs WHERE printer_id = ? AND status IN ('held', 'queued', 'printing', 'stopped', 'cancelling')`, job.PrinterID).Scan(&position)
 	job.Position = position
-	_, err = tx.Exec(`INSERT INTO jobs(id, printer_id, printer_name, owner_device_id, owner_name, document_name, file_path, native_job_id, status, position, pages, copies, submitted_at, updated_at, error) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
+	printTicket, err := json.Marshal(job.PrintTicket)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`INSERT INTO jobs(id, printer_id, printer_name, owner_device_id, owner_name, document_name, file_path, native_job_id, status, position, pages, copies, print_ticket, submitted_at, updated_at, error) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
 		job.ID, job.PrinterID, job.PrinterName, job.OwnerDeviceID, job.OwnerName, job.DocumentName, job.FilePath,
-		job.NativeJobID, job.Status, job.Position, job.Pages, job.Copies, job.SubmittedAt, job.UpdatedAt)
+		job.NativeJobID, job.Status, job.Position, job.Pages, job.Copies, string(printTicket), job.SubmittedAt, job.UpdatedAt)
 	if err != nil {
 		return err
 	}
@@ -170,11 +175,15 @@ func (s *Store) CreateIPPJob(relayJobID, printerID string) (int, error) {
 
 func (s *Store) JobByIPPID(jobID int) (model.Job, error) {
 	var job model.Job
+	var printTicket string
 	err := s.db.QueryRow(`
-SELECT j.id, j.printer_id, j.printer_name, j.owner_device_id, j.owner_name, j.document_name, j.file_path, j.native_job_id, j.status, j.position, j.pages, j.copies, j.submitted_at, j.updated_at, j.error
+SELECT j.id, j.printer_id, j.printer_name, j.owner_device_id, j.owner_name, j.document_name, j.file_path, j.native_job_id, j.status, j.position, j.pages, j.copies, j.print_ticket, j.submitted_at, j.updated_at, j.error
 FROM jobs j JOIN ipp_jobs i ON i.relay_job_id = j.id WHERE i.job_id = ?`, jobID).Scan(
-		&job.ID, &job.PrinterID, &job.PrinterName, &job.OwnerDeviceID, &job.OwnerName, &job.DocumentName, &job.FilePath, &job.NativeJobID, &job.Status, &job.Position, &job.Pages, &job.Copies, &job.SubmittedAt, &job.UpdatedAt, &job.Error,
+		&job.ID, &job.PrinterID, &job.PrinterName, &job.OwnerDeviceID, &job.OwnerName, &job.DocumentName, &job.FilePath, &job.NativeJobID, &job.Status, &job.Position, &job.Pages, &job.Copies, &printTicket, &job.SubmittedAt, &job.UpdatedAt, &job.Error,
 	)
+	if err == nil {
+		_ = json.Unmarshal([]byte(printTicket), &job.PrintTicket)
+	}
 	return job, err
 }
 
@@ -281,9 +290,13 @@ func (s *Store) CancelJobs(printerID, ownerDeviceID string) error {
 
 func (s *Store) Job(id string) (model.Job, error) {
 	var job model.Job
-	err := s.db.QueryRow(`SELECT id, printer_id, printer_name, owner_device_id, owner_name, document_name, file_path, native_job_id, status, position, pages, copies, submitted_at, updated_at, error FROM jobs WHERE id = ?`, id).Scan(
-		&job.ID, &job.PrinterID, &job.PrinterName, &job.OwnerDeviceID, &job.OwnerName, &job.DocumentName, &job.FilePath, &job.NativeJobID, &job.Status, &job.Position, &job.Pages, &job.Copies, &job.SubmittedAt, &job.UpdatedAt, &job.Error,
+	var printTicket string
+	err := s.db.QueryRow(`SELECT id, printer_id, printer_name, owner_device_id, owner_name, document_name, file_path, native_job_id, status, position, pages, copies, print_ticket, submitted_at, updated_at, error FROM jobs WHERE id = ?`, id).Scan(
+		&job.ID, &job.PrinterID, &job.PrinterName, &job.OwnerDeviceID, &job.OwnerName, &job.DocumentName, &job.FilePath, &job.NativeJobID, &job.Status, &job.Position, &job.Pages, &job.Copies, &printTicket, &job.SubmittedAt, &job.UpdatedAt, &job.Error,
 	)
+	if err == nil {
+		_ = json.Unmarshal([]byte(printTicket), &job.PrintTicket)
+	}
 	return job, err
 }
 

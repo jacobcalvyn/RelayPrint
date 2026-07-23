@@ -33,39 +33,69 @@ type Device struct {
 }
 
 type Printer struct {
-	ID           string   `json:"id"`
-	SystemName   string   `json:"systemName"`
-	DisplayName  string   `json:"displayName"`
-	HostDeviceID string   `json:"hostDeviceId"`
-	HostName     string   `json:"hostName"`
-	OwnerName    string   `json:"ownerName"`
-	Address      string   `json:"address"`
-	IPPURI       string   `json:"-"`
-	RemoteToken  string   `json:"-"`
-	CanInstall   bool     `json:"canInstall"`
-	Source       string   `json:"source"`
-	Status       string   `json:"status"`
-	Shared       bool     `json:"shared"`
-	Capabilities []string `json:"capabilities"`
-	UpdatedAt    string   `json:"updatedAt"`
+	ID           string              `json:"id"`
+	SystemName   string              `json:"systemName"`
+	DisplayName  string              `json:"displayName"`
+	HostDeviceID string              `json:"hostDeviceId"`
+	HostName     string              `json:"hostName"`
+	OwnerName    string              `json:"ownerName"`
+	Address      string              `json:"address"`
+	IPPURI       string              `json:"-"`
+	RemoteToken  string              `json:"-"`
+	CanInstall   bool                `json:"canInstall"`
+	Source       string              `json:"source"`
+	Status       string              `json:"status"`
+	Shared       bool                `json:"shared"`
+	Capabilities []string            `json:"capabilities"`
+	PrintProfile PrinterPrintProfile `json:"printProfile"`
+	UpdatedAt    string              `json:"updatedAt"`
+}
+
+type MediaSize struct {
+	Name          string `json:"name"`
+	WidthMicrons  int    `json:"widthMicrons"`
+	HeightMicrons int    `json:"heightMicrons"`
+}
+
+type PrinterPrintProfile struct {
+	Media                []MediaSize `json:"media"`
+	DefaultMedia         string      `json:"defaultMedia"`
+	ColorModes           []string    `json:"colorModes"`
+	DefaultColorMode     string      `json:"defaultColorMode"`
+	Sides                []string    `json:"sides"`
+	DefaultSides         string      `json:"defaultSides"`
+	ResolutionsDPI       []int       `json:"resolutionsDpi"`
+	DefaultResolutionDPI int         `json:"defaultResolutionDpi"`
+}
+
+type PrintTicket struct {
+	MediaName     string `json:"mediaName,omitempty"`
+	WidthMicrons  int    `json:"widthMicrons,omitempty"`
+	HeightMicrons int    `json:"heightMicrons,omitempty"`
+	Orientation   int    `json:"orientation,omitempty"`
+	Sides         string `json:"sides,omitempty"`
+	ColorMode     string `json:"colorMode,omitempty"`
+	Quality       int    `json:"quality,omitempty"`
+	ResolutionDPI int    `json:"resolutionDpi,omitempty"`
 }
 
 type Job struct {
-	ID            string `json:"id"`
-	PrinterID     string `json:"printerId"`
-	PrinterName   string `json:"printerName"`
-	OwnerDeviceID string `json:"ownerDeviceId"`
-	OwnerName     string `json:"ownerName"`
-	DocumentName  string `json:"documentName"`
-	FilePath      string `json:"-"`
-	NativeJobID   string `json:"-"`
-	Status        string `json:"status"`
-	Position      int    `json:"position"`
-	Pages         int    `json:"pages"`
-	Copies        int    `json:"copies"`
-	SubmittedAt   string `json:"submittedAt"`
-	UpdatedAt     string `json:"updatedAt"`
-	Error         string `json:"error,omitempty"`
+	ID            string      `json:"id"`
+	PrinterID     string      `json:"printerId"`
+	PrinterName   string      `json:"printerName"`
+	OwnerDeviceID string      `json:"ownerDeviceId"`
+	OwnerName     string      `json:"ownerName"`
+	DocumentName  string      `json:"documentName"`
+	FilePath      string      `json:"-"`
+	NativeJobID   string      `json:"-"`
+	Status        string      `json:"status"`
+	Position      int         `json:"position"`
+	Pages         int         `json:"pages"`
+	Copies        int         `json:"copies"`
+	PrintTicket   PrintTicket `json:"-"`
+	SubmittedAt   string      `json:"submittedAt"`
+	UpdatedAt     string      `json:"updatedAt"`
+	Error         string      `json:"error,omitempty"`
 }
 
 type NetworkStatus struct {

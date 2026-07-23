@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
-	"strconv"
 	"strings"
 
 	"relayprint/services/agent/internal/model"
@@ -51,6 +50,7 @@ func (cupsSystem) ListPrinters(deviceID string) ([]model.Printer, error) {
 			DisplayName:  strings.ReplaceAll(name, "_", " "),
 			Status:       status,
 			Capabilities: []string{"System driver"},
+			PrintProfile: cupsPrinterProfile(name),
 		})
 	}
 	store.SortPrinters(items)
@@ -107,11 +107,8 @@ func (cupsSystem) ReconfigureRemote(systemName, displayName, _ string, ippURI st
 	return nil
 }
 
-func (cupsSystem) Print(systemName, filePath string, copies int) (string, error) {
-	if copies < 1 {
-		copies = 1
-	}
-	out, err := exec.Command("lp", "-d", systemName, "-n", strconv.Itoa(copies), "--", filePath).CombinedOutput()
+func (cupsSystem) Print(systemName, filePath string, copies int, ticket model.PrintTicket) (string, error) {
+	out, err := exec.Command("lp", cupsPrintArguments(systemName, filePath, copies, ticket)...).CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("submit print job: %s", strings.TrimSpace(string(out)))
 	}

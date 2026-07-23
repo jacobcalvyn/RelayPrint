@@ -3,7 +3,7 @@
 RelayPrint writes persistent diagnostics from both application processes:
 
 - `desktop.log` records Electron startup, renderer/GPU lifecycle, sidecar readiness, the Windows PDF bridge, the macOS application-process Local Network probe, and control-request failures.
-- `agent.log` records printer refreshes, LAN discovery, pairing outcomes, access changes, device forgetting, state-changing IPP operations, native spooler transitions, cancellation routing, and print-job outcomes. Successful repetitive IPP polling is omitted.
+- `agent.log` records printer refreshes, LAN discovery, pairing outcomes, access changes, device forgetting, state-changing IPP operations, sanitized IPP proxy failure stages, native spooler transitions, cancellation routing, and print-job outcomes. Successful repetitive IPP polling is omitted.
 
 Print diagnostics include `print_bridge_started`, `print_render_started`, `print_render_completed`, `print_render_failed`, `print_submission_started`, `native_job_detected`, `native_job_status`, `native_job_status_failed`, `job_cancel_requested`, `remote_cancel_forwarded`, `remote_cancel_response`, `native_cancel_completed`, `native_cancel_failed`, and terminal job events. Tokens, authorization headers, document contents, and spool paths are never logged.
 

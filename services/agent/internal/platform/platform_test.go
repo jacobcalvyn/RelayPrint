@@ -1,14 +1,51 @@
 package platform
 
 import (
+	"reflect"
 	"strings"
 	"testing"
+
+	"relayprint/services/agent/internal/model"
 )
 
 func TestParseCUPSRequestID(t *testing.T) {
 	output := "request id is Canon_G3010-42 (1 file(s))\n"
 	if got := parseCUPSRequestID(output); got != "Canon_G3010-42" {
 		t.Fatalf("unexpected CUPS job id: %q", got)
+	}
+}
+
+func TestCUPSPrintArgumentsPreservePrintTicket(t *testing.T) {
+	ticket := model.PrintTicket{
+		MediaName: "om_100x150mm_100x150mm", WidthMicrons: 100000, HeightMicrons: 150000,
+		Orientation: 4, Sides: "two-sided-long-edge", ColorMode: "monochrome", Quality: 4, ResolutionDPI: 203,
+	}
+	want := []string{
+		"-d", "Zebra", "-n", "2",
+		"-o", "media=om_100x150mm_100x150mm",
+		"-o", "orientation-requested=4",
+		"-o", "sides=two-sided-long-edge",
+		"-o", "print-color-mode=monochrome",
+		"-o", "print-quality=4",
+		"-o", "printer-resolution=203dpi",
+		"--", "/spool/label.pdf",
+	}
+	if got := cupsPrintArguments("Zebra", "/spool/label.pdf", 2, ticket); !reflect.DeepEqual(got, want) {
+		t.Fatalf("unexpected CUPS arguments:\n got: %#v\nwant: %#v", got, want)
+	}
+}
+
+func TestParseCUPSPrinterProfileUsesDriverDefaults(t *testing.T) {
+	profile := parseCUPSPrinterProfile(`PageSize/Media Size: A4 *100x150mm
+ColorModel/Color Mode: Gray *RGB
+Duplex/2-Sided: *None DuplexNoTumble DuplexTumble
+Resolution/Resolution: 203dpi *300dpi
+`)
+	if profile.DefaultMedia != "om_100x150mm_100x150mm" || profile.DefaultColorMode != "color" || profile.DefaultSides != "one-sided" || profile.DefaultResolutionDPI != 300 {
+		t.Fatalf("unexpected CUPS defaults: %#v", profile)
+	}
+	if len(profile.Media) != 2 || !containsOption(profile.Sides, "two-sided-long-edge") || !containsOption(profile.Sides, "two-sided-short-edge") {
+		t.Fatalf("supported printer capabilities were lost: %#v", profile)
 	}
 }
 

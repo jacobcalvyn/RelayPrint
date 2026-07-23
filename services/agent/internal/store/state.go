@@ -25,7 +25,7 @@ func (s *Store) State(self model.SelfDevice) (model.State, error) {
 }
 
 func (s *Store) printers() ([]model.Printer, error) {
-	rows, err := s.db.Query(`SELECT id, system_name, display_name, host_device_id, host_name, owner_name, address, ipp_uri, remote_token, source, status, shared, is_default, capabilities, updated_at FROM printers ORDER BY source, display_name`)
+	rows, err := s.db.Query(`SELECT id, system_name, display_name, host_device_id, host_name, owner_name, address, ipp_uri, remote_token, source, status, shared, is_default, capabilities, print_profile, updated_at FROM printers ORDER BY source, display_name`)
 	if err != nil {
 		return nil, err
 	}
@@ -34,8 +34,9 @@ func (s *Store) printers() ([]model.Printer, error) {
 	for rows.Next() {
 		var p model.Printer
 		var caps string
+		var profile string
 		var legacyDefault bool
-		if err := rows.Scan(&p.ID, &p.SystemName, &p.DisplayName, &p.HostDeviceID, &p.HostName, &p.OwnerName, &p.Address, &p.IPPURI, &p.RemoteToken, &p.Source, &p.Status, &p.Shared, &legacyDefault, &caps, &p.UpdatedAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.SystemName, &p.DisplayName, &p.HostDeviceID, &p.HostName, &p.OwnerName, &p.Address, &p.IPPURI, &p.RemoteToken, &p.Source, &p.Status, &p.Shared, &legacyDefault, &caps, &profile, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
 		p.RemoteToken, err = s.openSecret(p.RemoteToken)
@@ -43,6 +44,7 @@ func (s *Store) printers() ([]model.Printer, error) {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(caps), &p.Capabilities)
+		_ = json.Unmarshal([]byte(profile), &p.PrintProfile)
 		if p.Capabilities == nil {
 			p.Capabilities = []string{}
 		}

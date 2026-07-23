@@ -5,6 +5,7 @@ import { basename, extname, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { BrowserWindow } from "electron";
 import type { AppLogger } from "./logger.js";
+import { buildWindowsPrintOptions, normalizePrintTicket, type PrintTicket } from "./print-ticket.js";
 
 const maxBodyBytes = 16 * 1024;
 const maxDocumentBytes = 100 * 1024 * 1024;
@@ -14,6 +15,7 @@ type PrintRequest = {
   printerName: string;
   filePath: string;
   copies: number;
+  ticket: PrintTicket;
 };
 
 export class WindowsPrintBridge {
@@ -118,6 +120,7 @@ export class WindowsPrintBridge {
     if (extname(payload.filePath).toLowerCase() !== ".pdf") {
       throw new Error("Windows print bridge accepts PDF documents only");
     }
+    payload.ticket = normalizePrintTicket(payload.ticket);
     const [spoolRoot, filePath] = await Promise.all([realpath(this.spoolDir), realpath(payload.filePath)]);
     const pathFromRoot = relative(spoolRoot, filePath);
     if (!pathFromRoot || pathFromRoot.startsWith("..") || resolve(spoolRoot, pathFromRoot) !== filePath) {
@@ -164,13 +167,7 @@ export class WindowsPrintBridge {
       await new Promise((resolveDelay) => setTimeout(resolveDelay, 250));
       await new Promise<void>((resolvePrint, rejectPrint) => {
         const timeout = setTimeout(() => rejectPrint(new Error("Windows PDF rendering timed out")), renderTimeoutMs);
-        printWindow.webContents.print({
-          silent: true,
-          deviceName: payload.printerName,
-          printBackground: true,
-          copies: payload.copies,
-          usePrinterDefaultPageSize: true,
-        }, (success, failureReason) => {
+        printWindow.webContents.print(buildWindowsPrintOptions(payload), (success, failureReason) => {
           clearTimeout(timeout);
           if (!success) {
             rejectPrint(new Error(failureReason || "Windows rejected the rendered PDF"));

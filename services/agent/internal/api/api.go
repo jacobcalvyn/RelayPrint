@@ -59,6 +59,13 @@ const (
 	maxIPPProxyResponse = 4 * 1024 * 1024
 )
 
+var (
+	errIPPProxyTranslation = errors.New("IPP proxy URI translation failed")
+	errIPPProxyDecode      = errors.New("IPP proxy response decode failed")
+	errIPPProxyEncode      = errors.New("IPP proxy response encode failed")
+	errIPPProxyCapability  = errors.New("IPP proxy response retained a capability")
+)
+
 type NetworkMonitor interface {
 	Snapshot() model.NetworkStatus
 	Check(context.Context)
@@ -240,7 +247,7 @@ func (s *Server) proxyIPP(w http.ResponseWriter, r *http.Request) {
 	if strings.EqualFold(strings.TrimSpace(strings.Split(contentType, ";")[0]), goipp.ContentType) {
 		body, err = sanitizeIPPProxyResponse(body, endpoint, printer.IPPURI, printer.RemoteToken)
 		if err != nil {
-			log.Printf("event=ipp_proxy_response_failed printer_id=%s host_device_id=%s reason=invalid_ipp", printer.ID, printer.HostDeviceID)
+			log.Printf("event=ipp_proxy_response_failed printer_id=%s host_device_id=%s reason=invalid_ipp stage=%s upstream_status=%d body_bytes=%d", printer.ID, printer.HostDeviceID, ippProxyFailureStage(err), response.StatusCode, len(body))
 			http.Error(w, "printer host returned an invalid IPP response", http.StatusBadGateway)
 			return
 		}
@@ -268,15 +275,19 @@ func readBoundedResponse(reader io.Reader, limit int64) ([]byte, error) {
 
 func sanitizeIPPProxyResponse(data []byte, upstreamURI, localURI, secret string) ([]byte, error) {
 	if upstreamURI == "" || localURI == "" || secret == "" {
-		return nil, errors.New("IPP proxy URI translation is incomplete")
+		return nil, errIPPProxyTranslation
+	}
+	upstreamURIs, err := equivalentIPPProxyURIs(upstreamURI)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errIPPProxyTranslation, err)
 	}
 	message := &goipp.Message{}
 	if err := message.Decode(bytes.NewReader(data)); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errIPPProxyDecode, err)
 	}
 	if message.Groups != nil {
 		for index := range message.Groups {
-			rewriteIPPAttributes(message.Groups[index].Attrs, upstreamURI, localURI)
+			rewriteIPPAttributes(message.Groups[index].Attrs, upstreamURIs, localURI)
 		}
 	} else {
 		groups := []*goipp.Attributes{
@@ -286,33 +297,70 @@ func sanitizeIPPProxyResponse(data []byte, upstreamURI, localURI, secret string)
 			&message.Future13, &message.Future14, &message.Future15,
 		}
 		for _, attributes := range groups {
-			rewriteIPPAttributes(*attributes, upstreamURI, localURI)
+			rewriteIPPAttributes(*attributes, upstreamURIs, localURI)
 		}
 	}
 	var output bytes.Buffer
 	if err := message.Encode(&output); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errIPPProxyEncode, err)
 	}
 	if bytes.Contains(output.Bytes(), []byte(secret)) {
-		return nil, errors.New("IPP response still contains a printer capability")
+		return nil, errIPPProxyCapability
 	}
 	return output.Bytes(), nil
 }
 
-func rewriteIPPAttributes(attributes goipp.Attributes, upstreamURI, localURI string) {
+func equivalentIPPProxyURIs(upstreamURI string) ([]string, error) {
+	parsed, err := url.Parse(upstreamURI)
+	if err != nil || parsed.Host == "" || parsed.Path == "" || parsed.User != nil {
+		return nil, errors.New("invalid upstream URI")
+	}
+	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return nil, errors.New("unsupported upstream URI scheme")
+	}
+	transportURI := parsed.String()
+	printerURI := *parsed
+	if parsed.Scheme == "https" {
+		printerURI.Scheme = "ipps"
+	} else {
+		printerURI.Scheme = "ipp"
+	}
+	return []string{transportURI, printerURI.String()}, nil
+}
+
+func ippProxyFailureStage(err error) string {
+	switch {
+	case errors.Is(err, errIPPProxyTranslation):
+		return "translation"
+	case errors.Is(err, errIPPProxyDecode):
+		return "decode"
+	case errors.Is(err, errIPPProxyEncode):
+		return "encode"
+	case errors.Is(err, errIPPProxyCapability):
+		return "capability"
+	default:
+		return "unknown"
+	}
+}
+
+func rewriteIPPAttributes(attributes goipp.Attributes, upstreamURIs []string, localURI string) {
 	for attributeIndex := range attributes {
 		for valueIndex := range attributes[attributeIndex].Values {
 			value := &attributes[attributeIndex].Values[valueIndex]
 			if value.T == goipp.TagURI {
 				if uri, ok := value.V.(goipp.String); ok {
 					text := string(uri)
-					if text == upstreamURI || strings.HasPrefix(text, upstreamURI+"/") {
-						value.V = goipp.String(localURI + strings.TrimPrefix(text, upstreamURI))
+					for _, upstreamURI := range upstreamURIs {
+						if text == upstreamURI || strings.HasPrefix(text, upstreamURI+"/") {
+							value.V = goipp.String(localURI + strings.TrimPrefix(text, upstreamURI))
+							break
+						}
 					}
 				}
 			}
 			if collection, ok := value.V.(goipp.Collection); ok {
-				rewriteIPPAttributes(goipp.Attributes(collection), upstreamURI, localURI)
+				rewriteIPPAttributes(goipp.Attributes(collection), upstreamURIs, localURI)
 				value.V = collection
 			}
 		}

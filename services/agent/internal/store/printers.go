@@ -38,9 +38,10 @@ func (s *Store) ReplaceLocalPrinters(self model.SelfDevice, printers []model.Pri
 	}
 	for _, printer := range printers {
 		caps, _ := json.Marshal(printer.Capabilities)
+		profile, _ := json.Marshal(printer.PrintProfile)
 		_, err = tx.Exec(`
-INSERT INTO printers(id, system_name, display_name, host_device_id, host_name, owner_name, address, ipp_uri, remote_token, source, status, shared, is_default, capabilities, updated_at)
-VALUES(?, ?, ?, ?, ?, ?, '', '', '', 'local', ?, 0, 0, ?, ?)
+INSERT INTO printers(id, system_name, display_name, host_device_id, host_name, owner_name, address, ipp_uri, remote_token, source, status, shared, is_default, capabilities, print_profile, updated_at)
+VALUES(?, ?, ?, ?, ?, ?, '', '', '', 'local', ?, 0, 0, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
   system_name = excluded.system_name,
   display_name = excluded.display_name,
@@ -49,9 +50,10 @@ ON CONFLICT(id) DO UPDATE SET
   owner_name = excluded.owner_name,
   status = excluded.status,
   capabilities = excluded.capabilities,
+	print_profile = excluded.print_profile,
   updated_at = excluded.updated_at`,
 			printer.ID, printer.SystemName, printer.DisplayName, self.ID, self.Hostname, self.OwnerName,
-			printer.Status, string(caps), now)
+			printer.Status, string(caps), string(profile), now)
 		if err != nil {
 			return err
 		}
@@ -87,13 +89,14 @@ func (s *Store) UpsertRemotePrinters(device model.Device, printers []model.Print
 			return err
 		}
 		caps, _ := json.Marshal(printer.Capabilities)
+		profile, _ := json.Marshal(printer.PrintProfile)
 		remoteToken, err := s.sealSecret(printer.RemoteToken)
 		if err != nil {
 			return err
 		}
 		_, err = tx.Exec(`
-INSERT INTO printers(id, system_name, display_name, host_device_id, host_name, owner_name, address, ipp_uri, remote_token, source, status, shared, is_default, capabilities, updated_at)
-VALUES(?, '', ?, ?, ?, ?, ?, ?, ?, 'remote', ?, 1, 0, ?, ?)
+INSERT INTO printers(id, system_name, display_name, host_device_id, host_name, owner_name, address, ipp_uri, remote_token, source, status, shared, is_default, capabilities, print_profile, updated_at)
+VALUES(?, '', ?, ?, ?, ?, ?, ?, ?, 'remote', ?, 1, 0, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
   display_name = excluded.display_name,
   host_name = excluded.host_name,
@@ -104,10 +107,11 @@ ON CONFLICT(id) DO UPDATE SET
   status = excluded.status,
   shared = 1,
   capabilities = excluded.capabilities,
+	print_profile = excluded.print_profile,
   updated_at = excluded.updated_at
 WHERE printers.source = 'remote' AND printers.host_device_id = excluded.host_device_id`,
 			printer.ID, printer.DisplayName, device.ID, device.Hostname, device.OwnerName, device.Address, printer.IPPURI, remoteToken,
-			printer.Status, string(caps), now)
+			printer.Status, string(caps), string(profile), now)
 		if err != nil {
 			return err
 		}
@@ -185,14 +189,16 @@ func (s *Store) Printer(id string) (model.Printer, error) {
 	var p model.Printer
 	var caps string
 	var legacyDefault bool
-	err := s.db.QueryRow(`SELECT id, system_name, display_name, host_device_id, host_name, owner_name, address, ipp_uri, remote_token, source, status, shared, is_default, capabilities, updated_at FROM printers WHERE id = ?`, id).Scan(
-		&p.ID, &p.SystemName, &p.DisplayName, &p.HostDeviceID, &p.HostName, &p.OwnerName, &p.Address, &p.IPPURI, &p.RemoteToken, &p.Source, &p.Status, &p.Shared, &legacyDefault, &caps, &p.UpdatedAt,
+	var profile string
+	err := s.db.QueryRow(`SELECT id, system_name, display_name, host_device_id, host_name, owner_name, address, ipp_uri, remote_token, source, status, shared, is_default, capabilities, print_profile, updated_at FROM printers WHERE id = ?`, id).Scan(
+		&p.ID, &p.SystemName, &p.DisplayName, &p.HostDeviceID, &p.HostName, &p.OwnerName, &p.Address, &p.IPPURI, &p.RemoteToken, &p.Source, &p.Status, &p.Shared, &legacyDefault, &caps, &profile, &p.UpdatedAt,
 	)
 	if err == nil {
 		p.RemoteToken, err = s.openSecret(p.RemoteToken)
 	}
 	if err == nil {
 		_ = json.Unmarshal([]byte(caps), &p.Capabilities)
+		_ = json.Unmarshal([]byte(profile), &p.PrintProfile)
 		if p.Capabilities == nil {
 			p.Capabilities = []string{}
 		}

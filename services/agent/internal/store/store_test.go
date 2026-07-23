@@ -242,7 +242,10 @@ func TestPrinterSharingAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	printer := model.Printer{ID: StablePrinterID(self.ID, "Canon_G3010"), SystemName: "Canon_G3010", DisplayName: "Canon G3010", Status: "ready", Capabilities: []string{"Color", "A4"}}
+	printer := model.Printer{
+		ID: StablePrinterID(self.ID, "Canon_G3010"), SystemName: "Canon_G3010", DisplayName: "Canon G3010", Status: "ready", Capabilities: []string{"Color", "A4"},
+		PrintProfile: model.PrinterPrintProfile{Media: []model.MediaSize{{Name: "iso_a4_210x297mm", WidthMicrons: 210000, HeightMicrons: 297000}}, DefaultMedia: "iso_a4_210x297mm"},
+	}
 	stale := model.Printer{ID: StablePrinterID(self.ID, "Removed_Queue"), SystemName: "Removed_Queue", DisplayName: "Removed Queue", Status: "ready"}
 	if err := s.ReplaceLocalPrinters(self, []model.Printer{printer, stale}); err != nil {
 		t.Fatal(err)
@@ -269,6 +272,9 @@ func TestPrinterSharingAndPermissions(t *testing.T) {
 	}
 	if len(state.Printers) != 1 || !state.Printers[0].Shared {
 		t.Fatalf("shared printer not persisted: %#v", state.Printers)
+	}
+	if state.Printers[0].PrintProfile.DefaultMedia != "iso_a4_210x297mm" {
+		t.Fatalf("printer print profile not persisted: %#v", state.Printers[0].PrintProfile)
 	}
 	if len(state.Devices) != 1 || state.Devices[0].Access != "allowed" {
 		t.Fatalf("device permission not persisted: %#v", state.Devices)
@@ -711,9 +717,16 @@ func TestQueueLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	job := model.Job{ID: "job_1", PrinterID: "printer_1", PrinterName: "Canon", OwnerDeviceID: self.ID, OwnerName: self.OwnerName, DocumentName: "invoice.pdf", Status: "queued", Copies: 1}
+	job := model.Job{
+		ID: "job_1", PrinterID: "printer_1", PrinterName: "Canon", OwnerDeviceID: self.ID, OwnerName: self.OwnerName, DocumentName: "invoice.pdf", Status: "queued", Copies: 1,
+		PrintTicket: model.PrintTicket{MediaName: "iso_a4_210x297mm", WidthMicrons: 210000, HeightMicrons: 297000, Orientation: 4, Sides: "one-sided", ColorMode: "color", Quality: 4, ResolutionDPI: 300},
+	}
 	if err := s.CreateJob(job); err != nil {
 		t.Fatal(err)
+	}
+	stored, err := s.Job(job.ID)
+	if err != nil || stored.PrintTicket != job.PrintTicket {
+		t.Fatalf("print ticket did not survive storage: got=%#v want=%#v err=%v", stored.PrintTicket, job.PrintTicket, err)
 	}
 	if err := s.UpdateJobStatus(job.ID, "printing", ""); err != nil {
 		t.Fatal(err)

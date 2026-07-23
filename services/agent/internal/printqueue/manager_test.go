@@ -15,6 +15,7 @@ type mockSystem struct {
 	cancelledSystem string
 	cancelledJob    string
 	cancelErr       error
+	printedTicket   model.PrintTicket
 }
 
 func (m *mockSystem) ListPrinters(string) ([]model.Printer, error)           { return nil, nil }
@@ -23,7 +24,10 @@ func (m *mockSystem) ReconfigureRemote(string, string, string, string) error { r
 func (m *mockSystem) RemoveRemote(string) error                              { return nil }
 func (m *mockSystem) IsInstalled(string) (bool, error)                       { return true, nil }
 func (m *mockSystem) OpenPrinterSettings() error                             { return nil }
-func (m *mockSystem) Print(string, string, int) (string, error)              { return "native-42", nil }
+func (m *mockSystem) Print(_ string, _ string, _ int, ticket model.PrintTicket) (string, error) {
+	m.printedTicket = ticket
+	return "native-42", nil
+}
 func (m *mockSystem) JobStatus(string, string) (platform.JobState, error) {
 	return platform.JobState{Status: "completed"}, nil
 }
@@ -39,7 +43,8 @@ func TestRunTracksNativeJobUntilCompletion(t *testing.T) {
 	if err := os.WriteFile(filePath, []byte("test"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	job := model.Job{ID: "job_1", PrinterID: printer.ID, PrinterName: printer.DisplayName, OwnerDeviceID: "device_a", OwnerName: "A", DocumentName: "document.pdf", FilePath: filePath, Status: "queued"}
+	ticket := model.PrintTicket{MediaName: "iso_a4_210x297mm", WidthMicrons: 210000, HeightMicrons: 297000, Orientation: 3, Sides: "one-sided", ColorMode: "color", Quality: 4, ResolutionDPI: 300}
+	job := model.Job{ID: "job_1", PrinterID: printer.ID, PrinterName: printer.DisplayName, OwnerDeviceID: "device_a", OwnerName: "A", DocumentName: "document.pdf", FilePath: filePath, Status: "queued", PrintTicket: ticket}
 	if err := dataStore.CreateJob(job); err != nil {
 		t.Fatal(err)
 	}
@@ -51,6 +56,9 @@ func TestRunTracksNativeJobUntilCompletion(t *testing.T) {
 	}
 	if stored.Status != "completed" || stored.NativeJobID != "native-42" || stored.Position != 0 {
 		t.Fatalf("unexpected completed job: %#v", stored)
+	}
+	if manager.system.(*mockSystem).printedTicket != ticket {
+		t.Fatalf("persisted print ticket was not sent to the OS: %#v", manager.system.(*mockSystem).printedTicket)
 	}
 	if _, err := os.Stat(filePath); !os.IsNotExist(err) {
 		t.Fatalf("spool file was not removed: %v", err)

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Check, Copy, ExternalLink, ListOrdered, Monitor, Printer as PrinterIcon, RefreshCw, RotateCcw, Settings, Users, WifiOff, type LucideIcon } from "lucide-react";
+import { AlertTriangle, Check, Copy, ExternalLink, ListOrdered, Monitor, Printer as PrinterIcon, RefreshCw, RotateCcw, Settings, Users, WifiOff, X, type LucideIcon } from "lucide-react";
 import { uiScaleOptions, type UIScale, type ViewID } from "./app/types";
 import { useAgentState } from "./app/useAgentState";
 import { LoadingState } from "./components/Entity";
@@ -10,6 +10,7 @@ import { PrintersView } from "./features/printers/PrintersView";
 import { QueueView } from "./features/queue/QueueView";
 import { SettingsView } from "./features/settings/SettingsView";
 import { applyResolvedTheme, readThemePreference, themeStorageKey } from "./theme";
+import type { QueueFilter } from "./view-model";
 
 const navItems: Array<{ id: ViewID; label: string; icon: LucideIcon }> = [
   { id: "printers", label: "Printers", icon: PrinterIcon },
@@ -23,7 +24,8 @@ function App() {
   const [view, setView] = useState<ViewID>("printers");
   const [uiScale, setUIScale] = useState<UIScale>(readUIScale);
   const [theme, setTheme] = useState(readThemePreference);
-  const { state, loading, busy, error, toast, cancellingJobId, runAction, cancelJob, refresh, dismissError, reportError } = useAgentState();
+  const [queueFilter, setQueueFilter] = useState<QueueFilter>("active");
+  const { state, loading, busy, error, toast, failedJob, cancellingJobId, runAction, cancelJob, refresh, dismissError, dismissFailedJob, reportError } = useAgentState();
 
   useEffect(() => {
     window.relayPrint?.rendererReady();
@@ -80,11 +82,12 @@ function App() {
     <main className="workspace">
       <WorkspaceHeader view={view} busy={busy} onRefresh={() => runAction({ path: "/v1/printers/refresh", method: "POST" }, "Printers refreshed")} onOpenPrinterSettings={() => runAction({ path: "/v1/system/printers/open-settings", method: "POST" }, "Printer settings opened")} />
       {error ? <div className="error-banner" role="alert"><WifiOff size={16} /><span>{error}</span><button onClick={() => { dismissError(); void refresh(); }} aria-label="Retry"><RotateCcw size={15} /></button></div> : null}
+      {failedJob ? <div className="job-alert-banner" role="alert"><AlertTriangle size={17} /><span><strong>Print failed</strong><small>{failedJob.documentName} could not be printed on {failedJob.printerName}.</small></span><button className="text-button" onClick={() => { setQueueFilter("all"); setView("queue"); dismissFailedJob(); }}>View history</button><button className="icon-button" onClick={dismissFailedJob} aria-label="Dismiss print failure"><X size={15} /></button></div> : null}
       <AnimatePresence mode="wait"><motion.section key={view} className="view-stage" aria-label={navItems.find((item) => item.id === view)?.label} initial={{ opacity: 0, y: 7 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -4 }} transition={{ duration: 0.17, ease: "easeOut" }}>
         {loading ? <LoadingState /> : null}
         {!loading && view === "printers" ? <PrintersView state={state} busy={busy} runAction={runAction} /> : null}
         {!loading && view === "computers" ? <ComputersView state={state} busy={busy} runAction={runAction} /> : null}
-        {!loading && view === "queue" ? <QueueView jobs={state.jobs} printers={state.printers} selfId={state.self.id} busy={busy} cancellingJobId={cancellingJobId} cancelJob={cancelJob} /> : null}
+        {!loading && view === "queue" ? <QueueView jobs={state.jobs} printers={state.printers} selfId={state.self.id} busy={busy} cancellingJobId={cancellingJobId} filter={queueFilter} setFilter={setQueueFilter} cancelJob={cancelJob} /> : null}
         {!loading && view === "devices" ? <DevicesView devices={state.devices} busy={busy} runAction={runAction} /> : null}
         {!loading && view === "settings" ? <SettingsView state={state} busy={busy} runAction={runAction} uiScale={uiScale} setUIScale={setUIScale} theme={theme} setTheme={setTheme} /> : null}
       </motion.section></AnimatePresence>

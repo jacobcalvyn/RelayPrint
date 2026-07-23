@@ -83,8 +83,8 @@ func (m *Manager) Run(jobID string, printer model.Printer, filePath string, copi
 		size = info.Size()
 	}
 	started := time.Now()
-	log.Printf("event=print_submission_started job_id=%s printer_id=%s format=%s bytes=%d copies=%d", jobID, printer.ID, filepath.Ext(filePath), size, copies)
-	nativeJobID, err := m.system.Print(printer.SystemName, filePath, copies)
+	log.Printf("event=print_submission_started job_id=%s printer_id=%s format=%s bytes=%d copies=%d media=%s orientation=%d sides=%s color=%s resolution_dpi=%d", jobID, printer.ID, filepath.Ext(filePath), size, copies, job.PrintTicket.MediaName, job.PrintTicket.Orientation, job.PrintTicket.Sides, job.PrintTicket.ColorMode, job.PrintTicket.ResolutionDPI)
+	nativeJobID, err := m.system.Print(printer.SystemName, filePath, copies, job.PrintTicket)
 	if err != nil {
 		current, currentErr := m.store.Job(jobID)
 		if currentErr == nil && !isCancellationStatus(current.Status) {

@@ -160,7 +160,7 @@ func (s *Server) getPrinterAttributes(request *goipp.Message, printer model.Prin
 			}
 		}
 	}
-	color := hasCapability(printer, "color")
+	profile := normalizedPrinterProfile(printer)
 	operations := []goipp.Value{
 		goipp.Integer(goipp.OpPrintJob), goipp.Integer(goipp.OpValidateJob), goipp.Integer(goipp.OpCreateJob),
 		goipp.Integer(goipp.OpSendDocument), goipp.Integer(goipp.OpCancelJob), goipp.Integer(goipp.OpGetJobAttributes),
@@ -172,29 +172,21 @@ func (s *Server) getPrinterAttributes(request *goipp.Message, printer model.Prin
 	for _, format := range documentFormats {
 		formats = append(formats, goipp.String(format))
 	}
-	colorModes := []goipp.Value{goipp.String("monochrome")}
-	defaultColorMode := "monochrome"
-	if color {
-		colorModes = []goipp.Value{goipp.String("color")}
-		defaultColorMode = "color"
+	colorModes := stringValues(profile.ColorModes)
+	sides := stringValues(profile.Sides)
+	mediaValues := make([]goipp.Value, 0, len(profile.Media))
+	mediaCollections := make([]goipp.Value, 0, len(profile.Media))
+	mediaSizeCollections := make([]goipp.Value, 0, len(profile.Media))
+	for _, media := range profile.Media {
+		mediaValues = append(mediaValues, goipp.String(media.Name))
+		mediaCollections = append(mediaCollections, goipp.Collection(mediaCollectionAttributes(media)))
+		mediaSizeCollections = append(mediaSizeCollections, goipp.Collection(mediaSizeAttributes(media)))
 	}
-	sides := []goipp.Value{goipp.String("one-sided")}
-	mediaSize := goipp.MakeAttrCollection("media-size",
-		goipp.MakeAttr("x-dimension", goipp.TagInteger, goipp.Integer(21000)),
-		goipp.MakeAttr("y-dimension", goipp.TagInteger, goipp.Integer(29700)),
-	)
-	mediaCollection := func(name string) goipp.Attribute {
-		return goipp.MakeAttrCollection(name,
-			goipp.MakeAttr("media-key", goipp.TagKeyword, goipp.String("iso_a4_210x297mm")),
-			goipp.MakeAttr("media-size-name", goipp.TagKeyword, goipp.String("iso_a4_210x297mm")),
-			mediaSize,
-			goipp.MakeAttr("media-bottom-margin", goipp.TagInteger, goipp.Integer(0)),
-			goipp.MakeAttr("media-left-margin", goipp.TagInteger, goipp.Integer(0)),
-			goipp.MakeAttr("media-right-margin", goipp.TagInteger, goipp.Integer(0)),
-			goipp.MakeAttr("media-top-margin", goipp.TagInteger, goipp.Integer(0)),
-			goipp.MakeAttr("media-type", goipp.TagKeyword, goipp.String("stationery")),
-		)
+	resolutionValues := make([]goipp.Value, 0, len(profile.ResolutionsDPI))
+	for _, dpi := range profile.ResolutionsDPI {
+		resolutionValues = append(resolutionValues, goipp.Resolution{Xres: dpi, Yres: dpi, Units: goipp.UnitsDpi})
 	}
+	defaultMedia := profileMedia(profile, profile.DefaultMedia)
 
 	displayName := compactPrinterText(printer.DisplayName, 63)
 	location := compactPrinterText(strings.Trim(strings.TrimSpace(s.self.OwnerName)+" · "+strings.TrimSpace(s.self.Hostname), " ·"), 63)
@@ -237,46 +229,43 @@ func (s *Server) getPrinterAttributes(request *goipp.Message, printer model.Prin
 		goipp.MakeAttr("multiple-operation-time-out", goipp.TagInteger, goipp.Integer(60)),
 		goipp.MakeAttr("multiple-operation-time-out-action", goipp.TagKeyword, goipp.String("abort-job")),
 		goipp.MakeAttr("page-ranges-supported", goipp.TagBoolean, goipp.Boolean(false)),
-		goipp.MakeAttr("color-supported", goipp.TagBoolean, goipp.Boolean(color)),
+		goipp.MakeAttr("color-supported", goipp.TagBoolean, goipp.Boolean(containsString(profile.ColorModes, "color"))),
 		goipp.MakeAttr("copies-default", goipp.TagInteger, goipp.Integer(1)),
 		goipp.MakeAttr("copies-supported", goipp.TagRange, goipp.Range{Lower: 1, Upper: maxSupportedCopies()}),
-		goipp.MakeAttr("media-default", goipp.TagKeyword, goipp.String("iso_a4_210x297mm")),
-		goipp.MakeAttr("media-supported", goipp.TagKeyword, goipp.String("iso_a4_210x297mm"), goipp.String("na_letter_8.5x11in")),
-		goipp.MakeAttr("media-ready", goipp.TagKeyword, goipp.String("iso_a4_210x297mm")),
-		mediaCollection("media-col-default"),
-		mediaCollection("media-col-database"),
-		mediaCollection("media-col-ready"),
+		goipp.MakeAttr("media-default", goipp.TagKeyword, goipp.String(defaultMedia.Name)),
+		goipp.MakeAttr("media-supported", goipp.TagKeyword, mediaValues[0], mediaValues[1:]...),
+		goipp.MakeAttr("media-ready", goipp.TagKeyword, goipp.String(defaultMedia.Name)),
+		goipp.MakeAttr("media-col-default", goipp.TagBeginCollection, goipp.Collection(mediaCollectionAttributes(defaultMedia))),
+		goipp.MakeAttr("media-col-database", goipp.TagBeginCollection, mediaCollections[0], mediaCollections[1:]...),
+		goipp.MakeAttr("media-col-ready", goipp.TagBeginCollection, goipp.Collection(mediaCollectionAttributes(defaultMedia))),
 		goipp.MakeAttr("media-bottom-margin-supported", goipp.TagInteger, goipp.Integer(0)),
 		goipp.MakeAttr("media-left-margin-supported", goipp.TagInteger, goipp.Integer(0)),
 		goipp.MakeAttr("media-right-margin-supported", goipp.TagInteger, goipp.Integer(0)),
 		goipp.MakeAttr("media-top-margin-supported", goipp.TagInteger, goipp.Integer(0)),
-		goipp.MakeAttrCollection("media-size-supported",
-			goipp.MakeAttr("x-dimension", goipp.TagInteger, goipp.Integer(21000)),
-			goipp.MakeAttr("y-dimension", goipp.TagInteger, goipp.Integer(29700)),
-		),
+		goipp.MakeAttr("media-size-supported", goipp.TagBeginCollection, mediaSizeCollections[0], mediaSizeCollections[1:]...),
 		goipp.MakeAttr("media-source-supported", goipp.TagKeyword, goipp.String("auto")),
 		goipp.MakeAttr("media-type-supported", goipp.TagKeyword, goipp.String("stationery")),
 		goipp.MakeAttr("media-col-supported", goipp.TagKeyword, goipp.String("media-bottom-margin"), goipp.String("media-left-margin"), goipp.String("media-right-margin"), goipp.String("media-size"), goipp.String("media-size-name"), goipp.String("media-source"), goipp.String("media-top-margin"), goipp.String("media-type")),
-		goipp.MakeAttr("print-color-mode-default", goipp.TagKeyword, goipp.String(defaultColorMode)),
+		goipp.MakeAttr("print-color-mode-default", goipp.TagKeyword, goipp.String(profile.DefaultColorMode)),
 		goipp.MakeAttr("print-color-mode-supported", goipp.TagKeyword, colorModes[0], colorModes[1:]...),
 		goipp.MakeAttr("print-content-optimize-default", goipp.TagKeyword, goipp.String("auto")),
 		goipp.MakeAttr("print-content-optimize-supported", goipp.TagKeyword, goipp.String("auto")),
 		goipp.MakeAttr("print-rendering-intent-default", goipp.TagKeyword, goipp.String("auto")),
 		goipp.MakeAttr("print-rendering-intent-supported", goipp.TagKeyword, goipp.String("auto")),
-		goipp.MakeAttr("sides-default", goipp.TagKeyword, goipp.String("one-sided")),
+		goipp.MakeAttr("sides-default", goipp.TagKeyword, goipp.String(profile.DefaultSides)),
 		goipp.MakeAttr("sides-supported", goipp.TagKeyword, sides[0], sides[1:]...),
 		goipp.MakeAttr("finishings-default", goipp.TagEnum, goipp.Integer(3)),
 		goipp.MakeAttr("finishings-supported", goipp.TagEnum, goipp.Integer(3)),
 		goipp.MakeAttr("orientation-requested-default", goipp.TagEnum, goipp.Integer(3)),
-		goipp.MakeAttr("orientation-requested-supported", goipp.TagEnum, goipp.Integer(3)),
+		goipp.MakeAttr("orientation-requested-supported", goipp.TagEnum, goipp.Integer(3), goipp.Integer(4)),
 		goipp.MakeAttr("print-quality-default", goipp.TagEnum, goipp.Integer(4)),
 		goipp.MakeAttr("print-quality-supported", goipp.TagEnum, goipp.Integer(4)),
-		goipp.MakeAttr("printer-resolution-default", goipp.TagResolution, goipp.Resolution{Xres: 300, Yres: 300, Units: goipp.UnitsDpi}),
-		goipp.MakeAttr("printer-resolution-supported", goipp.TagResolution, goipp.Resolution{Xres: 300, Yres: 300, Units: goipp.UnitsDpi}),
-		goipp.MakeAttr("pwg-raster-document-resolution-supported", goipp.TagResolution, goipp.Resolution{Xres: 300, Yres: 300, Units: goipp.UnitsDpi}),
+		goipp.MakeAttr("printer-resolution-default", goipp.TagResolution, goipp.Resolution{Xres: profile.DefaultResolutionDPI, Yres: profile.DefaultResolutionDPI, Units: goipp.UnitsDpi}),
+		goipp.MakeAttr("printer-resolution-supported", goipp.TagResolution, resolutionValues[0], resolutionValues[1:]...),
+		goipp.MakeAttr("pwg-raster-document-resolution-supported", goipp.TagResolution, resolutionValues[0], resolutionValues[1:]...),
 		goipp.MakeAttr("pwg-raster-document-sheet-back", goipp.TagKeyword, goipp.String("normal")),
 		goipp.MakeAttr("pwg-raster-document-type-supported", goipp.TagKeyword, goipp.String("sgray_8"), goipp.String("srgb_8")),
-		goipp.MakeAttr("job-creation-attributes-supported", goipp.TagKeyword, goipp.String("copies"), goipp.String("document-format"), goipp.String("job-name"), goipp.String("media"), goipp.String("media-col")),
+		goipp.MakeAttr("job-creation-attributes-supported", goipp.TagKeyword, goipp.String("copies"), goipp.String("document-format"), goipp.String("job-name"), goipp.String("media"), goipp.String("media-col"), goipp.String("orientation-requested"), goipp.String("sides"), goipp.String("print-color-mode"), goipp.String("print-quality"), goipp.String("printer-resolution")),
 		goipp.MakeAttr("identify-actions-default", goipp.TagKeyword, goipp.String("display")),
 		goipp.MakeAttr("identify-actions-supported", goipp.TagKeyword, goipp.String("display")),
 		goipp.MakeAttr("printer-config-change-date-time", goipp.TagDateTime, goipp.Time{Time: s.started}),
@@ -326,7 +315,7 @@ func (s *Server) validateJob(request *goipp.Message, printer model.Printer) *goi
 	if copies := attrInteger(request.Job, "copies", 1); copies < 1 || copies > maxSupportedCopies() {
 		return baseResponse(request, goipp.StatusErrorAttributesOrValues, "copy count is not supported by the host")
 	}
-	if option := unsupportedJobOption(request, printer); option != "" {
+	if _, option := printTicketFromRequest(request, printer); option != "" {
 		return baseResponse(request, goipp.StatusErrorAttributesOrValues, option+" is not supported by the RelayPrint host")
 	}
 	return baseResponse(request, goipp.StatusOk, "successful-ok")
@@ -337,7 +326,8 @@ func (s *Server) createJob(request *goipp.Message, printer model.Printer, device
 	if copies < 1 || copies > maxSupportedCopies() {
 		return baseResponse(request, goipp.StatusErrorAttributesOrValues, "copy count is not supported by the host")
 	}
-	if option := unsupportedJobOption(request, printer); option != "" {
+	ticket, option := printTicketFromRequest(request, printer)
+	if option != "" {
 		return baseResponse(request, goipp.StatusErrorAttributesOrValues, option+" is not supported by the RelayPrint host")
 	}
 	relayJobID, err := identity.RandomID("job")
@@ -349,7 +339,7 @@ func (s *Server) createJob(request *goipp.Message, printer model.Printer, device
 	job := model.Job{
 		ID: relayJobID, PrinterID: printer.ID, PrinterName: printer.DisplayName,
 		OwnerDeviceID: deviceID, OwnerName: owner, DocumentName: name,
-		Status: "held", Copies: copies,
+		Status: "held", Copies: copies, PrintTicket: ticket,
 	}
 	if err := s.store.CreateJobLimitedAuthorized(job, maxActiveJobsPerDevice, token); err != nil {
 		if errors.Is(err, store.ErrActiveJobLimit) {
@@ -411,7 +401,8 @@ func (s *Server) printJob(request *goipp.Message, document io.Reader, printer mo
 	if copies < 1 || copies > maxSupportedCopies() {
 		return baseResponse(request, goipp.StatusErrorAttributesOrValues, "copy count is not supported by the host")
 	}
-	if option := unsupportedJobOption(request, printer); option != "" {
+	ticket, option := printTicketFromRequest(request, printer)
+	if option != "" {
 		return baseResponse(request, goipp.StatusErrorAttributesOrValues, option+" is not supported by the RelayPrint host")
 	}
 	format := attrString(request.Operation, "document-format", "application/octet-stream")
@@ -430,7 +421,7 @@ func (s *Server) printJob(request *goipp.Message, document io.Reader, printer mo
 	}
 	name := attrString(request.Operation, "job-name", "Untitled print job")
 	owner := attrString(request.Operation, "requesting-user-name", deviceID)
-	job := model.Job{ID: relayJobID, PrinterID: printer.ID, PrinterName: printer.DisplayName, OwnerDeviceID: deviceID, OwnerName: owner, DocumentName: name, FilePath: filePath, Status: "queued", Copies: copies}
+	job := model.Job{ID: relayJobID, PrinterID: printer.ID, PrinterName: printer.DisplayName, OwnerDeviceID: deviceID, OwnerName: owner, DocumentName: name, FilePath: filePath, Status: "queued", Copies: copies, PrintTicket: ticket}
 	if err := s.store.CreateJobLimitedAuthorized(job, maxActiveJobsPerDevice, token); err != nil {
 		_ = os.Remove(filePath)
 		if errors.Is(err, store.ErrActiveJobLimit) {
@@ -618,10 +609,18 @@ func responseOperationAttrs(message string) goipp.Attributes {
 }
 
 func (s *Server) writeResponse(w http.ResponseWriter, response *goipp.Message) {
+	payload, err := response.EncodeBytes()
+	if err != nil {
+		log.Printf("event=ipp_response_encode_failed request_id=%d status=%v", response.RequestID, goipp.Status(response.Code))
+		http.Error(w, "could not encode IPP response", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", goipp.ContentType)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_ = response.Encode(w)
+	if _, err := w.Write(payload); err != nil {
+		log.Printf("event=ipp_response_write_failed request_id=%d", response.RequestID)
+	}
 }
 
 func jobAttributes(job model.Job, jobID int, printerURI string) goipp.Attributes {
@@ -680,32 +679,291 @@ func hasAttribute(attrs goipp.Attributes, name string) bool {
 	return false
 }
 
-func unsupportedJobOption(request *goipp.Message, printer model.Printer) string {
+func printTicketFromRequest(request *goipp.Message, printer model.Printer) (model.PrintTicket, string) {
+	profile := normalizedPrinterProfile(printer)
+	media := profileMedia(profile, profile.DefaultMedia)
+	ticket := model.PrintTicket{
+		MediaName: media.Name, WidthMicrons: media.WidthMicrons, HeightMicrons: media.HeightMicrons,
+		Orientation: 3, Sides: profile.DefaultSides, ColorMode: profile.DefaultColorMode,
+		Quality: 4, ResolutionDPI: profile.DefaultResolutionDPI,
+	}
 	if hasAttribute(request.Job, "page-ranges") {
-		return "page-ranges"
+		return model.PrintTicket{}, "page-ranges"
 	}
-	if hasAttribute(request.Job, "sides") && attrString(request.Job, "sides", "") != "one-sided" {
-		return "sides"
+	for _, option := range []string{"finishings", "job-hold-until", "multiple-document-handling", "number-up", "output-bin", "sheet-collate"} {
+		if hasAttribute(request.Job, option) {
+			return model.PrintTicket{}, option
+		}
 	}
-	defaultColorMode := "monochrome"
-	if hasCapability(printer, "color") {
-		defaultColorMode = "color"
+	if requested := attrString(request.Job, "media", ""); requested != "" {
+		selected := profileMedia(profile, requested)
+		if selected.Name != requested {
+			return model.PrintTicket{}, "media"
+		}
+		ticket.MediaName, ticket.WidthMicrons, ticket.HeightMicrons = selected.Name, selected.WidthMicrons, selected.HeightMicrons
 	}
-	if hasAttribute(request.Job, "print-color-mode") && attrString(request.Job, "print-color-mode", "") != defaultColorMode {
-		return "print-color-mode"
+	if hasAttribute(request.Job, "media-col") {
+		collection, ok := attrCollection(request.Job, "media-col")
+		if !ok {
+			return model.PrintTicket{}, "media-col"
+		}
+		selected, valid := mediaFromCollection(collection, profile)
+		if !valid {
+			return model.PrintTicket{}, "media-col"
+		}
+		ticket.MediaName, ticket.WidthMicrons, ticket.HeightMicrons = selected.Name, selected.WidthMicrons, selected.HeightMicrons
+	}
+	if hasAttribute(request.Job, "orientation-requested") {
+		ticket.Orientation = attrInteger(request.Job, "orientation-requested", 0)
+		if ticket.Orientation != 3 && ticket.Orientation != 4 {
+			return model.PrintTicket{}, "orientation-requested"
+		}
+	}
+	if hasAttribute(request.Job, "sides") {
+		ticket.Sides = attrString(request.Job, "sides", "")
+		if !containsString(profile.Sides, ticket.Sides) {
+			return model.PrintTicket{}, "sides"
+		}
+	}
+	if hasAttribute(request.Job, "print-color-mode") {
+		ticket.ColorMode = attrString(request.Job, "print-color-mode", "")
+		if !containsString(profile.ColorModes, ticket.ColorMode) {
+			return model.PrintTicket{}, "print-color-mode"
+		}
 	}
 	for _, option := range []string{"print-content-optimize", "print-rendering-intent"} {
 		if hasAttribute(request.Job, option) && attrString(request.Job, option, "") != "auto" {
-			return option
+			return model.PrintTicket{}, option
 		}
 	}
-	if hasAttribute(request.Job, "print-quality") && attrInteger(request.Job, "print-quality", 0) != 4 {
-		return "print-quality"
+	if hasAttribute(request.Job, "print-scaling") && attrString(request.Job, "print-scaling", "") != "auto" {
+		return model.PrintTicket{}, "print-scaling"
 	}
-	if hasAttribute(request.Job, "orientation-requested") && attrInteger(request.Job, "orientation-requested", 0) != 3 {
-		return "orientation-requested"
+	if hasAttribute(request.Job, "print-quality") {
+		ticket.Quality = attrInteger(request.Job, "print-quality", 0)
+		if ticket.Quality != 4 {
+			return model.PrintTicket{}, "print-quality"
+		}
 	}
-	return ""
+	if hasAttribute(request.Job, "printer-resolution") {
+		resolution, ok := attrResolutionDPI(request.Job, "printer-resolution")
+		if !ok || !containsInt(profile.ResolutionsDPI, resolution) {
+			return model.PrintTicket{}, "printer-resolution"
+		}
+		ticket.ResolutionDPI = resolution
+	}
+	return ticket, ""
+}
+
+func normalizedPrinterProfile(printer model.Printer) model.PrinterPrintProfile {
+	input := printer.PrintProfile
+	profile := model.PrinterPrintProfile{}
+	for _, media := range input.Media {
+		if len(profile.Media) >= 128 {
+			break
+		}
+		if validMediaSize(media) && profileMedia(profile, media.Name).Name == "" {
+			profile.Media = append(profile.Media, media)
+		}
+	}
+	if len(profile.Media) == 0 {
+		profile.Media = []model.MediaSize{
+			{Name: "iso_a4_210x297mm", WidthMicrons: 210000, HeightMicrons: 297000},
+			{Name: "na_letter_8.5x11in", WidthMicrons: 215900, HeightMicrons: 279400},
+		}
+	}
+	profile.DefaultMedia = input.DefaultMedia
+	if profileMedia(profile, profile.DefaultMedia).Name == "" {
+		profile.DefaultMedia = profile.Media[0].Name
+	}
+	for _, mode := range input.ColorModes {
+		if (mode == "monochrome" || mode == "color") && !containsString(profile.ColorModes, mode) {
+			profile.ColorModes = append(profile.ColorModes, mode)
+		}
+	}
+	if len(profile.ColorModes) == 0 {
+		profile.ColorModes = []string{"monochrome"}
+		if hasCapability(printer, "color") {
+			profile.ColorModes = append(profile.ColorModes, "color")
+		}
+	}
+	profile.DefaultColorMode = input.DefaultColorMode
+	if !containsString(profile.ColorModes, profile.DefaultColorMode) {
+		profile.DefaultColorMode = profile.ColorModes[0]
+	}
+	for _, sides := range input.Sides {
+		if (sides == "one-sided" || sides == "two-sided-long-edge" || sides == "two-sided-short-edge") && !containsString(profile.Sides, sides) {
+			profile.Sides = append(profile.Sides, sides)
+		}
+	}
+	if len(profile.Sides) == 0 {
+		profile.Sides = []string{"one-sided"}
+		if hasExactCapability(printer, "duplex") {
+			profile.Sides = append(profile.Sides, "two-sided-long-edge", "two-sided-short-edge")
+		}
+	}
+	profile.DefaultSides = input.DefaultSides
+	if !containsString(profile.Sides, profile.DefaultSides) {
+		profile.DefaultSides = profile.Sides[0]
+	}
+	for _, dpi := range input.ResolutionsDPI {
+		if len(profile.ResolutionsDPI) >= 32 {
+			break
+		}
+		if dpi >= 72 && dpi <= 2400 && !containsInt(profile.ResolutionsDPI, dpi) {
+			profile.ResolutionsDPI = append(profile.ResolutionsDPI, dpi)
+		}
+	}
+	if len(profile.ResolutionsDPI) == 0 {
+		profile.ResolutionsDPI = []int{300}
+	}
+	profile.DefaultResolutionDPI = input.DefaultResolutionDPI
+	if !containsInt(profile.ResolutionsDPI, profile.DefaultResolutionDPI) {
+		profile.DefaultResolutionDPI = profile.ResolutionsDPI[0]
+	}
+	return profile
+}
+
+func stringValues(values []string) []goipp.Value {
+	result := make([]goipp.Value, 0, len(values))
+	for _, value := range values {
+		result = append(result, goipp.String(value))
+	}
+	return result
+}
+
+func mediaSizeAttributes(media model.MediaSize) goipp.Attributes {
+	return goipp.Attributes{
+		goipp.MakeAttr("x-dimension", goipp.TagInteger, goipp.Integer(media.WidthMicrons/10)),
+		goipp.MakeAttr("y-dimension", goipp.TagInteger, goipp.Integer(media.HeightMicrons/10)),
+	}
+}
+
+func mediaCollectionAttributes(media model.MediaSize) goipp.Attributes {
+	return goipp.Attributes{
+		goipp.MakeAttr("media-key", goipp.TagKeyword, goipp.String(media.Name)),
+		goipp.MakeAttr("media-size-name", goipp.TagKeyword, goipp.String(media.Name)),
+		goipp.MakeAttr("media-size", goipp.TagBeginCollection, goipp.Collection(mediaSizeAttributes(media))),
+		goipp.MakeAttr("media-bottom-margin", goipp.TagInteger, goipp.Integer(0)),
+		goipp.MakeAttr("media-left-margin", goipp.TagInteger, goipp.Integer(0)),
+		goipp.MakeAttr("media-right-margin", goipp.TagInteger, goipp.Integer(0)),
+		goipp.MakeAttr("media-top-margin", goipp.TagInteger, goipp.Integer(0)),
+		goipp.MakeAttr("media-type", goipp.TagKeyword, goipp.String("stationery")),
+	}
+}
+
+func attrCollection(attrs goipp.Attributes, name string) (goipp.Attributes, bool) {
+	for _, attr := range attrs {
+		if attr.Name == name && len(attr.Values) > 0 {
+			if collection, ok := attr.Values[0].V.(goipp.Collection); ok {
+				return goipp.Attributes(collection), true
+			}
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
+func mediaFromCollection(collection goipp.Attributes, profile model.PrinterPrintProfile) (model.MediaSize, bool) {
+	for _, margin := range []string{"media-bottom-margin", "media-left-margin", "media-right-margin", "media-top-margin"} {
+		if hasAttribute(collection, margin) && attrInteger(collection, margin, -1) != 0 {
+			return model.MediaSize{}, false
+		}
+	}
+	if hasAttribute(collection, "media-source") && attrString(collection, "media-source", "") != "auto" {
+		return model.MediaSize{}, false
+	}
+	if hasAttribute(collection, "media-type") && attrString(collection, "media-type", "") != "stationery" {
+		return model.MediaSize{}, false
+	}
+	name := attrString(collection, "media-size-name", "")
+	if name == "" {
+		name = attrString(collection, "media-key", "")
+	}
+	selected := profileMedia(profile, name)
+	if size, ok := attrCollection(collection, "media-size"); ok {
+		width := attrInteger(size, "x-dimension", 0) * 10
+		height := attrInteger(size, "y-dimension", 0) * 10
+		candidate := model.MediaSize{Name: name, WidthMicrons: width, HeightMicrons: height}
+		if !validMediaSize(candidate) {
+			return model.MediaSize{}, false
+		}
+		if selected.Name != "" && (selected.WidthMicrons != candidate.WidthMicrons || selected.HeightMicrons != candidate.HeightMicrons) {
+			return model.MediaSize{}, false
+		}
+		return candidate, true
+	}
+	return selected, selected.Name != ""
+}
+
+func profileMedia(profile model.PrinterPrintProfile, name string) model.MediaSize {
+	for _, media := range profile.Media {
+		if media.Name == name {
+			return media
+		}
+	}
+	return model.MediaSize{}
+}
+
+func validMediaSize(media model.MediaSize) bool {
+	if media.Name != "" && !validMediaName(media.Name) {
+		return false
+	}
+	return media.WidthMicrons >= 10000 && media.WidthMicrons <= 2000000 && media.HeightMicrons >= 10000 && media.HeightMicrons <= 2000000
+}
+
+func validMediaName(value string) bool {
+	if len(value) > 128 {
+		return false
+	}
+	for _, char := range value {
+		if (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') || (char >= '0' && char <= '9') || strings.ContainsRune("_.-", char) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func attrResolutionDPI(attrs goipp.Attributes, name string) (int, bool) {
+	for _, attr := range attrs {
+		if attr.Name != name || len(attr.Values) == 0 {
+			continue
+		}
+		resolution, ok := attr.Values[0].V.(goipp.Resolution)
+		if !ok || resolution.Units != goipp.UnitsDpi || resolution.Xres != resolution.Yres {
+			return 0, false
+		}
+		return resolution.Xres, true
+	}
+	return 0, false
+}
+
+func containsString(values []string, expected string) bool {
+	for _, value := range values {
+		if value == expected {
+			return true
+		}
+	}
+	return false
+}
+
+func containsInt(values []int, expected int) bool {
+	for _, value := range values {
+		if value == expected {
+			return true
+		}
+	}
+	return false
+}
+
+func hasExactCapability(printer model.Printer, expected string) bool {
+	for _, capability := range printer.Capabilities {
+		if strings.EqualFold(strings.TrimSpace(capability), expected) {
+			return true
+		}
+	}
+	return false
 }
 
 func attrInteger(attrs goipp.Attributes, name string, fallback int) int {

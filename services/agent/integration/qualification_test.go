@@ -50,7 +50,9 @@ func (*qualificationSystem) ReconfigureRemote(string, string, string, string) er
 func (*qualificationSystem) RemoveRemote(string) error                              { return nil }
 func (*qualificationSystem) IsInstalled(string) (bool, error)                       { return true, nil }
 func (*qualificationSystem) OpenPrinterSettings() error                             { return nil }
-func (*qualificationSystem) Print(string, string, int) (string, error)              { return "native-1", nil }
+func (*qualificationSystem) Print(string, string, int, model.PrintTicket) (string, error) {
+	return "native-1", nil
+}
 func (*qualificationSystem) JobStatus(string, string) (platform.JobState, error) {
 	return platform.JobState{Status: "completed"}, nil
 }
@@ -62,7 +64,13 @@ func TestPairedClientRefreshesNewSharedPrinterWithoutPairingAgain(t *testing.T) 
 	clientStore, clientSelf := openQualificationStore(t, "client", "CLIENT")
 
 	hostSystem := &qualificationSystem{}
-	first := model.Printer{ID: "printer_one", SystemName: "Printer One", DisplayName: "Printer One", Status: "ready", Capabilities: []string{"application/pdf"}}
+	first := model.Printer{
+		ID: "printer_one", SystemName: "Printer One", DisplayName: "Printer One", Status: "ready", Capabilities: []string{"application/pdf"},
+		PrintProfile: model.PrinterPrintProfile{
+			Media: []model.MediaSize{{Name: "om_100x150mm_100x150mm", WidthMicrons: 100000, HeightMicrons: 150000}}, DefaultMedia: "om_100x150mm_100x150mm",
+			ColorModes: []string{"monochrome"}, DefaultColorMode: "monochrome", Sides: []string{"one-sided"}, DefaultSides: "one-sided", ResolutionsDPI: []int{203}, DefaultResolutionDPI: 203,
+		},
+	}
 	second := model.Printer{ID: "printer_two", SystemName: "Printer Two", DisplayName: "Printer Two", Status: "ready", Capabilities: []string{"application/pdf"}}
 	hostSystem.setPrinters(first)
 	refreshHost := refreshQualificationPrinters(hostStore, hostSystem, hostSelf)
@@ -102,6 +110,10 @@ func TestPairedClientRefreshesNewSharedPrinterWithoutPairingAgain(t *testing.T) 
 		t.Fatalf("pairing failed: %d %s", pairResult.Code, pairResult.Body.String())
 	}
 	assertRemotePrinterCount(t, clientStore, clientSelf, 1)
+	remoteFirst, err := clientStore.Printer(first.ID)
+	if err != nil || remoteFirst.PrintProfile.DefaultMedia != first.PrintProfile.DefaultMedia || remoteFirst.PrintProfile.DefaultResolutionDPI != 203 {
+		t.Fatalf("printer profile did not cross the paired catalog: got=%#v err=%v", remoteFirst.PrintProfile, err)
+	}
 
 	hostSystem.setPrinters(first, second)
 	if err := refreshHost(); err != nil {

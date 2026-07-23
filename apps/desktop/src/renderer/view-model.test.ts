@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Job } from "./types";
-import { filterQueueJobs, queueEmptyState, shouldShowOtherLocalPrinters } from "./view-model";
+import { filterQueueJobs, newestUnseenFailedJob, queueEmptyState, shouldShowOtherLocalPrinters } from "./view-model";
 
 const job = (id: string, status: Job["status"], ownerDeviceId: string, printerId: string): Job => ({
   id,
@@ -34,6 +34,13 @@ describe("queue view model", () => {
     expect(queueEmptyState("active").title).toBe("Nothing is printing");
     expect(queueEmptyState("mine").title).toBe("No jobs sent by you");
     expect(queueEmptyState("all").title).toBe("No print history");
+  });
+
+  it("selects only the newest failed job that has not been reported", () => {
+    const older = { ...job("older", "failed", "self", "printer-a"), updatedAt: "2026-07-16T00:00:01.000Z" };
+    const newer = { ...job("newer", "failed", "self", "printer-a"), updatedAt: "2026-07-16T00:00:02.000Z" };
+    expect(newestUnseenFailedJob([older, newer, jobs[0]], new Set(["older"]))).toEqual(newer);
+    expect(newestUnseenFailedJob([older], new Set(["older"]))).toBeNull();
   });
 });
 
