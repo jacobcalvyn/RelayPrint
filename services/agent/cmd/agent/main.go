@@ -119,9 +119,6 @@ func main() {
 		log.Printf("event=printer_refresh count=%d", len(printers))
 		return nil
 	}
-	if err := refresh(); err != nil {
-		log.Printf("initial printer refresh: %v", err)
-	}
 	if *demo {
 		fatalIf(dataStore.SeedDemo(self))
 	}
@@ -213,6 +210,9 @@ func main() {
 	}
 	encoded, _ := json.Marshal(ready)
 	fmt.Println(string(encoded))
+	if !*demo {
+		startInitialPrinterRefresh(ctx, refresh)
+	}
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
@@ -226,6 +226,26 @@ func main() {
 	if lanHTTP != nil {
 		_ = lanHTTP.Shutdown(shutdownCtx)
 	}
+}
+
+func startInitialPrinterRefresh(ctx context.Context, refresh func() error) {
+	go func() {
+		log.Printf("event=initial_printer_refresh_started")
+		result := make(chan error, 1)
+		go func() {
+			result <- refresh()
+		}()
+		select {
+		case err := <-result:
+			if err != nil {
+				log.Printf("event=initial_printer_refresh_failed error=%s", sanitizeLogValue(err.Error()))
+				return
+			}
+			log.Printf("event=initial_printer_refresh_completed")
+		case <-ctx.Done():
+			log.Printf("event=initial_printer_refresh_cancelled")
+		}
+	}()
 }
 
 func newHTTPServer(handler http.Handler) *http.Server {

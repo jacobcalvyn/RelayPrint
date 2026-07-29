@@ -84,7 +84,10 @@ func psLiteral(value string) string {
 }
 
 func (windowsSystem) ListPrinters(deviceID string) ([]model.Printer, error) {
-	out, err := runPowerShell(`Add-Type -AssemblyName System.Drawing; $items = @(Get-CimInstance Win32_Printer | ForEach-Object { $printer = $_; $settings = New-Object System.Drawing.Printing.PrinterSettings; $settings.PrinterName = $printer.Name; $media = @(); $resolutions = @(); $defaultMedia = ''; $defaultColor = $false; $defaultDuplex = 'Simplex'; $defaultResolution = 0; if ($settings.IsValid) { $media = @($settings.PaperSizes | Select-Object -First 128 | ForEach-Object { @{ Name = [string]$_.PaperName; WidthMicrons = [int]($_.Width * 254); HeightMicrons = [int]($_.Height * 254) } }); $resolutions = @($settings.PrinterResolutions | Where-Object { $_.X -gt 0 -and $_.X -eq $_.Y } | ForEach-Object { [int]$_.X } | Select-Object -Unique -First 32); $defaults = $settings.DefaultPageSettings; if ($null -ne $defaults.PaperSize) { $defaultMedia = [string]$defaults.PaperSize.PaperName }; $defaultColor = [bool]$defaults.Color; if ($null -ne $defaults.PrinterResolution -and $defaults.PrinterResolution.X -gt 0 -and $defaults.PrinterResolution.X -eq $defaults.PrinterResolution.Y) { $defaultResolution = [int]$defaults.PrinterResolution.X }; $defaultDuplex = [string]$settings.Duplex }; @{ Name = [string]$printer.Name; PrinterStatus = [int]$printer.PrinterStatus; Media = $media; DefaultMediaName = $defaultMedia; Color = [bool]$settings.SupportsColor; DefaultColor = $defaultColor; Duplex = [bool]$settings.CanDuplex; DefaultDuplex = $defaultDuplex; ResolutionsDpi = $resolutions; DefaultResolutionDpi = $defaultResolution } }); $items | ConvertTo-Json -Depth 5 -Compress`)
+	script := `Add-Type -AssemblyName System.Drawing; $items = @(Get-CimInstance Win32_Printer | Where-Object { ` +
+		powershellNonRelayPrintQueueFilter("$_.Name") +
+		` } | ForEach-Object { $printer = $_; $settings = New-Object System.Drawing.Printing.PrinterSettings; $settings.PrinterName = $printer.Name; $media = @(); $resolutions = @(); $defaultMedia = ''; $defaultColor = $false; $defaultDuplex = 'Simplex'; $defaultResolution = 0; if ($settings.IsValid) { $media = @($settings.PaperSizes | Select-Object -First 128 | ForEach-Object { @{ Name = [string]$_.PaperName; WidthMicrons = [int]($_.Width * 254); HeightMicrons = [int]($_.Height * 254) } }); $resolutions = @($settings.PrinterResolutions | Where-Object { $_.X -gt 0 -and $_.X -eq $_.Y } | ForEach-Object { [int]$_.X } | Select-Object -Unique -First 32); $defaults = $settings.DefaultPageSettings; if ($null -ne $defaults.PaperSize) { $defaultMedia = [string]$defaults.PaperSize.PaperName }; $defaultColor = [bool]$defaults.Color; if ($null -ne $defaults.PrinterResolution -and $defaults.PrinterResolution.X -gt 0 -and $defaults.PrinterResolution.X -eq $defaults.PrinterResolution.Y) { $defaultResolution = [int]$defaults.PrinterResolution.X }; $defaultDuplex = [string]$settings.Duplex }; @{ Name = [string]$printer.Name; PrinterStatus = [int]$printer.PrinterStatus; Media = $media; DefaultMediaName = $defaultMedia; Color = [bool]$settings.SupportsColor; DefaultColor = $defaultColor; Duplex = [bool]$settings.CanDuplex; DefaultDuplex = $defaultDuplex; ResolutionsDpi = $resolutions; DefaultResolutionDpi = $defaultResolution } }); $items | ConvertTo-Json -Depth 5 -Compress`
+	out, err := runPowerShell(script)
 	if err != nil {
 		return nil, fmt.Errorf("enumerate printers: %s", strings.TrimSpace(string(out)))
 	}
@@ -140,18 +143,17 @@ func windowsPrinterProfile(printer windowsPrinter) model.PrinterPrintProfile {
 	if defaultMedia.Name != "" {
 		profile.DefaultMedia = defaultMedia.Name
 	}
-	profile.ColorModes = []string{"monochrome"}
 	profile.DefaultColorMode = "monochrome"
-	if printer.Color {
-		profile.ColorModes = append(profile.ColorModes, "color")
-		if printer.DefaultColor {
-			profile.DefaultColorMode = "color"
-		}
+	if printer.Color && printer.DefaultColor {
+		profile.DefaultColorMode = "color"
 	}
-	profile.Sides = []string{"one-sided"}
+	// Electron forwards a rendered PDF to the Windows driver. Vendor drivers
+	// have produced invalid (including solid-black) output when Chromium
+	// overrides color, duplex, or DPI. Advertise only the physical queue's
+	// current defaults for these settings and let that queue apply them.
+	profile.ColorModes = []string{profile.DefaultColorMode}
 	profile.DefaultSides = "one-sided"
 	if printer.Duplex {
-		profile.Sides = append(profile.Sides, "two-sided-long-edge", "two-sided-short-edge")
 		switch strings.ToLower(printer.DefaultDuplex) {
 		case "vertical", "two-sided-long-edge", "longedge":
 			profile.DefaultSides = "two-sided-long-edge"
@@ -159,13 +161,10 @@ func windowsPrinterProfile(printer windowsPrinter) model.PrinterPrintProfile {
 			profile.DefaultSides = "two-sided-short-edge"
 		}
 	}
-	for _, dpi := range printer.ResolutionsDPI {
-		if dpi >= 72 && dpi <= 2400 && !containsResolution(profile.ResolutionsDPI, dpi) {
-			profile.ResolutionsDPI = append(profile.ResolutionsDPI, dpi)
-		}
-	}
-	if containsResolution(profile.ResolutionsDPI, printer.DefaultResolutionDPI) {
+	profile.Sides = []string{profile.DefaultSides}
+	if printer.DefaultResolutionDPI >= 72 && printer.DefaultResolutionDPI <= 2400 {
 		profile.DefaultResolutionDPI = printer.DefaultResolutionDPI
+		profile.ResolutionsDPI = []int{printer.DefaultResolutionDPI}
 	}
 	return profile
 }
@@ -219,16 +218,23 @@ func (windowsSystem) InstallRemote(displayName, ippURI string) (string, error) {
 	out, err := runPowerShell(script)
 	var result windowsPrinterInstallResult
 	if decodeErr := json.Unmarshal([]byte(strings.TrimSpace(string(out))), &result); decodeErr != nil {
+		cleanupWindowsRemoteQueue(name)
 		if err == nil {
 			return "", NewInstallError("queue_verification_failed", "PowerShell returned an invalid success response")
 		}
 		return "", NewInstallError("windows_ipp_install_failed", strings.TrimSpace(string(out))+" "+err.Error())
 	}
 	if err != nil || !result.OK {
+		cleanupWindowsRemoteQueue(name)
 		detail := strings.TrimSpace(strings.Join([]string{result.Message, result.Category, result.ErrorID}, " "))
 		return "", NewInstallError(result.Code, detail)
 	}
 	return name, nil
+}
+
+func cleanupWindowsRemoteQueue(name string) {
+	script := `$printer = Get-Printer -Name ` + psLiteral(name) + ` -ErrorAction SilentlyContinue; if ($null -ne $printer) { $printer | Remove-Printer -ErrorAction SilentlyContinue }`
+	_, _ = runPowerShell(script)
 }
 
 func (windowsSystem) ReconfigureRemote(systemName, displayName, previousIPPURI, ippURI string) error {

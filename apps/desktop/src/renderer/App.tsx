@@ -10,6 +10,7 @@ import { PrintersView } from "./features/printers/PrintersView";
 import { QueueView } from "./features/queue/QueueView";
 import { SettingsView } from "./features/settings/SettingsView";
 import { applyResolvedTheme, readThemePreference, themeStorageKey } from "./theme";
+import type { DesktopBuildInfo } from "./types";
 import type { QueueFilter } from "./view-model";
 
 const navItems: Array<{ id: ViewID; label: string; icon: LucideIcon }> = [
@@ -25,10 +26,16 @@ function App() {
   const [uiScale, setUIScale] = useState<UIScale>(readUIScale);
   const [theme, setTheme] = useState(readThemePreference);
   const [queueFilter, setQueueFilter] = useState<QueueFilter>("active");
+  const [desktopBuild, setDesktopBuild] = useState<DesktopBuildInfo | null>(null);
   const { state, loading, busy, error, toast, failedJob, cancellingJobId, runAction, cancelJob, refresh, dismissError, dismissFailedJob, reportError } = useAgentState();
 
   useEffect(() => {
     window.relayPrint?.rendererReady();
+    let mounted = true;
+    window.relayPrint?.getBuildInfo()
+      .then((info) => { if (mounted) setDesktopBuild(info); })
+      .catch(() => {});
+    return () => { mounted = false; };
   }, []);
 
   useEffect(() => {
@@ -66,6 +73,7 @@ function App() {
 
   const activeJobs = state.jobs.filter((job) => ["held", "queued", "printing", "stopped", "cancelling"].includes(job.status)).length;
   const sharedPrinters = state.printers.filter((printer) => printer.source === "local" && printer.shared).length;
+  const productVersion = desktopBuild?.version ?? state.build.version;
 
   return <div className="app-shell">
     <aside className="sidebar">
@@ -78,6 +86,7 @@ function App() {
       <div className="sidebar-spacer" />
       <div className="host-status"><strong>{state.self.hostname || "Starting…"}</strong><small>{sharedPrinters ? `${sharedPrinters} printer${sharedPrinters === 1 ? "" : "s"} shared` : "No printers shared"}</small></div>
       <PairingCode pin={state.self.pairingPin} onRotate={() => runAction({ path: "/v1/pairing/rotate", method: "POST" }, "Pairing code rotated")} />
+      <button className="sidebar-version" onClick={() => setView("settings")} title="Open About RelayPrint">RelayPrint v{productVersion}</button>
     </aside>
     <main className="workspace">
       <WorkspaceHeader view={view} busy={busy} onRefresh={() => runAction({ path: "/v1/printers/refresh", method: "POST" }, "Printers refreshed")} onOpenPrinterSettings={() => runAction({ path: "/v1/system/printers/open-settings", method: "POST" }, "Printer settings opened")} />
@@ -89,7 +98,7 @@ function App() {
         {!loading && view === "computers" ? <ComputersView state={state} busy={busy} runAction={runAction} /> : null}
         {!loading && view === "queue" ? <QueueView jobs={state.jobs} printers={state.printers} selfId={state.self.id} busy={busy} cancellingJobId={cancellingJobId} filter={queueFilter} setFilter={setQueueFilter} cancelJob={cancelJob} /> : null}
         {!loading && view === "devices" ? <DevicesView devices={state.devices} busy={busy} runAction={runAction} /> : null}
-        {!loading && view === "settings" ? <SettingsView state={state} busy={busy} runAction={runAction} uiScale={uiScale} setUIScale={setUIScale} theme={theme} setTheme={setTheme} /> : null}
+        {!loading && view === "settings" ? <SettingsView state={state} desktopBuild={desktopBuild} busy={busy} runAction={runAction} uiScale={uiScale} setUIScale={setUIScale} theme={theme} setTheme={setTheme} /> : null}
       </motion.section></AnimatePresence>
     </main>
     <AnimatePresence>{toast ? <motion.div className="toast" role="status" aria-live="polite" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 8 }}><Check size={16} /> {toast}</motion.div> : null}</AnimatePresence>

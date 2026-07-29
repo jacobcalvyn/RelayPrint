@@ -4,7 +4,7 @@ RelayPrint follows Semantic Versioning for the desktop application, bundled Go a
 
 ## Release identifiers
 
-- `0.2.0-alpha.1` is an unstable public test build.
+- `0.2.0-alpha.3` is the current unstable public test line.
 - `alpha.2`, `alpha.3`, and later identifiers are new immutable builds; published assets are never replaced in place.
 - A patch release, such as `0.2.1`, contains backward-compatible fixes.
 - A minor release, such as `0.3.0`, may add features or require an explicitly documented alpha migration.
@@ -14,9 +14,9 @@ Changes that invalidate pairings, alter the database incompatibly, or change the
 
 ## Build identity
 
-The root package manifest is the release-version source. The desktop package must match it, and the agent receives that version plus the source commit during the build. Settings and diagnostic logs display the application version, agent version, commit, platform, architecture, and LAN protocol.
+The root package manifest is the release-version source. The desktop package and lockfile must match it, and the bundled agent receives that version plus the source commit during the build. RelayPrint presents one product version to users. The bundled agent version, commit, platform, architecture, and LAN protocol remain available as technical diagnostics and trigger an update warning if the desktop and agent versions differ.
 
-Tags use the exact form `v<version>`, for example `v0.2.0-alpha.1`. A tag must identify a commit on protected `main`. Dirty, unknown, or mismatched agent builds cannot pass release verification.
+Tags use the exact form `v<version>`, for example `v0.2.0-alpha.3`. A tag must identify a commit on protected `main`. Dirty, unknown, or mismatched agent builds cannot pass release verification.
 
 ## Release support
 

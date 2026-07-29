@@ -55,8 +55,9 @@ type Server struct {
 }
 
 const (
-	DefaultIPPProxyPort = 53845
-	maxIPPProxyResponse = 4 * 1024 * 1024
+	DefaultIPPProxyPort     = 53845
+	maxIPPProxyResponse     = 4 * 1024 * 1024
+	printerPreflightTimeout = 5 * time.Second
 )
 
 var (
@@ -497,6 +498,11 @@ func (s *Server) installPrinter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if printer.SystemName == "" {
+		if err := s.preflightRemotePrinter(r.Context(), printer); err != nil {
+			log.Printf("event=printer_install_preflight_failed printer_id=%s host_device_id=%s reason=host_unreachable", printer.ID, printer.HostDeviceID)
+			s.writeAPIError(w, http.StatusServiceUnavailable, "printer_connection_unavailable", "RelayPrint could not reach the printer host. Keep RelayPrint open on both computers and try again.")
+			return
+		}
 		systemName, err := s.system.InstallRemote(printer.DisplayName, printer.IPPURI)
 		if err != nil {
 			var installErr *platform.InstallError
@@ -508,13 +514,70 @@ func (s *Server) installPrinter(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusBadGateway, err)
 			return
 		}
+		installed, verifyErr := s.system.IsInstalled(systemName)
+		if verifyErr != nil || !installed {
+			if cleanupErr := s.system.RemoveRemote(systemName); cleanupErr != nil {
+				log.Printf("event=printer_install_rollback_failed printer_id=%s system_name=%s", printer.ID, systemName)
+			}
+			log.Printf("event=printer_install_verification_failed printer_id=%s system_name=%s installed=%t", printer.ID, systemName, installed)
+			s.writeAPIError(w, http.StatusBadGateway, "queue_verification_failed", "Windows did not finish creating the printer. RelayPrint removed the incomplete queue; try again.")
+			return
+		}
 		if err := s.store.SetPrinterSystemName(printer.ID, systemName); err != nil {
+			if cleanupErr := s.system.RemoveRemote(systemName); cleanupErr != nil {
+				log.Printf("event=printer_install_rollback_failed printer_id=%s system_name=%s", printer.ID, systemName)
+			}
 			s.writeError(w, http.StatusInternalServerError, err)
 			return
 		}
 		log.Printf("event=printer_installed printer_id=%s system_name=%s", printer.ID, systemName)
 	}
 	s.state(w, r)
+}
+
+func (s *Server) preflightRemotePrinter(ctx context.Context, printer model.Printer) error {
+	device, err := s.store.Device(printer.HostDeviceID)
+	if err != nil || device.Access != "allowed" || device.PublicKey == "" || device.Fingerprint == "" {
+		return errors.New("printer host is not paired")
+	}
+	endpoint, err := remoteHostEndpoint(device.Address, "/ipp/"+url.PathEscape(printer.ID)+"/"+url.PathEscape(printer.RemoteToken))
+	if err != nil {
+		return err
+	}
+	message := goipp.NewRequest(goipp.DefaultVersion, goipp.OpGetPrinterAttributes, 1)
+	message.Operation.Add(goipp.MakeAttr("attributes-charset", goipp.TagCharset, goipp.String("utf-8")))
+	message.Operation.Add(goipp.MakeAttr("attributes-natural-language", goipp.TagLanguage, goipp.String("en")))
+	message.Operation.Add(goipp.MakeAttr("requested-attributes", goipp.TagKeyword, goipp.String("printer-state")))
+	payload, err := message.EncodeBytes()
+	if err != nil {
+		return err
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Content-Type", goipp.ContentType)
+	request.Header.Set("Accept", goipp.ContentType)
+	response, err := s.clientFor(device, printerPreflightTimeout).Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK || !strings.EqualFold(strings.TrimSpace(strings.Split(response.Header.Get("Content-Type"), ";")[0]), goipp.ContentType) {
+		return errors.New("printer host returned an invalid preflight response")
+	}
+	body, err := readBoundedResponse(response.Body, 1<<20)
+	if err != nil {
+		return err
+	}
+	ippResponse := &goipp.Message{}
+	if err := ippResponse.Decode(bytes.NewReader(body)); err != nil {
+		return err
+	}
+	if goipp.Status(ippResponse.Code) != goipp.StatusOk || ippResponse.RequestID != message.RequestID {
+		return errors.New("printer host rejected the preflight request")
+	}
+	return nil
 }
 
 func (s *Server) removePrinter(w http.ResponseWriter, r *http.Request) {

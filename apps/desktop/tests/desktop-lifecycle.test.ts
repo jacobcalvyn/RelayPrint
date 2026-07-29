@@ -43,12 +43,14 @@ describe("desktop lifecycle hardening", () => {
     expect(main).toContain("startup_registration_verified");
   });
 
-  it("exposes exact application and agent build identity for diagnostics", () => {
+  it("exposes one product version with exact component identity for diagnostics", () => {
     expect(preload).toContain('getBuildInfo: () => ipcRenderer.invoke("app:get-build-info")');
     expect(preload).toContain("copyVersionInfo");
     expect(main).toContain('ipcMain.handle("app:get-build-info"');
     expect(main).toContain('ipcMain.handle("app:copy-version-info"');
     expect(settings).toContain("About RelayPrint");
+    expect(settings).toContain("Background service");
+    expect(settings).toContain("Technical details");
     expect(settings).toContain("LAN protocol");
     expect(settings).toContain("Copy version information");
     expect(agentClient).toContain("protocolVersion: this.ready.protocolVersion");
@@ -75,6 +77,8 @@ describe("desktop lifecycle hardening", () => {
   });
 
   it("restarts the background agent with bounded backoff after an unexpected exit", () => {
+    expect(main).toContain('startAgentInBackground("app_ready")');
+    expect(main).toContain("agent_background_start_failed");
     expect(agentClient).toContain("agent_restart_scheduled");
     expect(agentClient).toContain("agent_restart_attempt");
     expect(agentClient).toContain("Math.min(1_000 * 2 ** Math.min(attempt - 1, 5), 30_000)");
@@ -91,9 +95,10 @@ describe("printer and computer list semantics", () => {
     expect(printers).not.toContain("Shared by ${printer.ownerName}");
   });
 
-  it("separates this computer from printer hosts", () => {
+  it("separates this computer, paired hosts, and nearby discoveries", () => {
     expect(computers).toContain("<span>This computer</span>");
-    expect(computers).toContain("<span>Printer hosts</span>");
+    expect(computers).toContain("<span>Connected computers</span>");
+    expect(computers).toContain("<span>Nearby computers</span>");
     expect(computers).toContain("printerCountFor");
     expect(computers).not.toContain("device.printerIds.length");
   });

@@ -32,6 +32,8 @@ type mockSystem struct {
 	reconfiguredURI    string
 	settingsOpen       bool
 	installErr         error
+	installed          bool
+	isInstalledErr     error
 }
 
 type handlerTransport struct {
@@ -232,7 +234,7 @@ func (m *mockSystem) RemoveRemote(name string) error {
 	m.removedName = name
 	return nil
 }
-func (m *mockSystem) IsInstalled(string) (bool, error)                             { return true, nil }
+func (m *mockSystem) IsInstalled(string) (bool, error)                             { return m.installed, m.isInstalledErr }
 func (m *mockSystem) OpenPrinterSettings() error                                   { m.settingsOpen = true; return nil }
 func (m *mockSystem) Print(string, string, int, model.PrintTicket) (string, error) { return "", nil }
 func (m *mockSystem) JobStatus(string, string) (platform.JobState, error) {
@@ -251,12 +253,34 @@ func setupServer(t *testing.T) (*Server, *store.Store, model.SelfDevice, *mockSy
 	if err != nil {
 		t.Fatal(err)
 	}
-	system := &mockSystem{}
+	system := &mockSystem{installed: true}
 	server, err := New(dataStore, system, self, func() error { return nil }, filepath.Join(t.TempDir(), "spool"), false, nil, DefaultIPPProxyPort)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return server, dataStore, self, system
+}
+
+func allowRemotePrinterPreflight(t *testing.T, server *Server) {
+	t.Helper()
+	server.remote = &http.Client{Transport: handlerTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if !strings.HasPrefix(request.URL.Path, "/ipp/") {
+			t.Fatalf("preflight used unexpected path: %s", request.URL.Path)
+		}
+		ippRequest := &goipp.Message{}
+		if err := ippRequest.Decode(request.Body); err != nil {
+			t.Fatalf("preflight sent invalid IPP: %v", err)
+		}
+		response := goipp.NewResponse(goipp.DefaultVersion, goipp.StatusOk, ippRequest.RequestID)
+		response.Operation = goipp.Attributes{
+			goipp.MakeAttr("attributes-charset", goipp.TagCharset, goipp.String("utf-8")),
+			goipp.MakeAttr("attributes-natural-language", goipp.TagLanguage, goipp.String("en")),
+		}
+		w.Header().Set("Content-Type", goipp.ContentType)
+		if err := response.Encode(w); err != nil {
+			t.Fatal(err)
+		}
+	})}}
 }
 
 func TestDiscoveryScanCanBeTriggeredFromDesktop(t *testing.T) {
@@ -621,9 +645,13 @@ func TestBlockingDeviceCancelsInFlightCatalogRefresh(t *testing.T) {
 
 func TestRemotePrinterInstallAndRemoveUsesNativeQueue(t *testing.T) {
 	server, dataStore, self, system := setupServer(t)
+	publicKey, _, err := identity.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
 	device := model.Device{
 		ID: "dev_host", OwnerName: "Remote Owner", Hostname: "REMOTE-01", IP: "192.168.1.30",
-		Address: "https://192.168.1.30:53843", Fingerprint: "11:22:33", Status: "online", Access: "allowed",
+		Address: "https://192.168.1.30:53843", Fingerprint: identity.Fingerprint(publicKey), PublicKey: publicKey, Status: "online", Access: "allowed",
 	}
 	if err := dataStore.UpsertDevice(device); err != nil {
 		t.Fatal(err)
@@ -635,6 +663,7 @@ func TestRemotePrinterInstallAndRemoveUsesNativeQueue(t *testing.T) {
 	if err := dataStore.UpsertRemotePrinters(device, []model.Printer{printer}); err != nil {
 		t.Fatal(err)
 	}
+	allowRemotePrinterPreflight(t, server)
 	request := httptest.NewRequest(http.MethodPost, "/v1/printers/remote_printer/install", nil)
 	request.Header.Set("Authorization", "Bearer local-test-token")
 	recorder := httptest.NewRecorder()
@@ -670,9 +699,13 @@ func TestRemotePrinterInstallAndRemoveUsesNativeQueue(t *testing.T) {
 
 func TestRemotePrinterInstallReturnsActionablePlatformError(t *testing.T) {
 	server, dataStore, _, system := setupServer(t)
+	publicKey, _, err := identity.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
 	device := model.Device{
 		ID: "dev_install_host", OwnerName: "Remote Owner", Hostname: "REMOTE-02", IP: "192.168.1.31",
-		Address: "https://192.168.1.31:53843", Fingerprint: "22:33:44", Status: "online", Access: "allowed",
+		Address: "https://192.168.1.31:53843", Fingerprint: identity.Fingerprint(publicKey), PublicKey: publicKey, Status: "online", Access: "allowed",
 	}
 	if err := dataStore.UpsertDevice(device); err != nil {
 		t.Fatal(err)
@@ -684,6 +717,7 @@ func TestRemotePrinterInstallReturnsActionablePlatformError(t *testing.T) {
 	if err := dataStore.UpsertRemotePrinters(device, []model.Printer{printer}); err != nil {
 		t.Fatal(err)
 	}
+	allowRemotePrinterPreflight(t, server)
 	system.installErr = platform.NewInstallError("spooler_unavailable", "Spooler Stopped")
 	request := httptest.NewRequest(http.MethodPost, "/v1/printers/remote_install_failure/install", nil)
 	request.Header.Set("Authorization", "Bearer local-test-token")
@@ -691,6 +725,79 @@ func TestRemotePrinterInstallReturnsActionablePlatformError(t *testing.T) {
 	server.LocalHandler("local-test-token").ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusBadGateway || !strings.Contains(recorder.Body.String(), `"code":"spooler_unavailable"`) || strings.Contains(recorder.Body.String(), "Spooler Stopped") {
 		t.Fatalf("install error was not stable and sanitized: %d %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestRemotePrinterInstallRequiresReachableHostBeforeCreatingQueue(t *testing.T) {
+	server, dataStore, _, system := setupServer(t)
+	publicKey, _, err := identity.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := model.Device{
+		ID: "dev_offline_host", OwnerName: "Remote Owner", Hostname: "REMOTE-03", IP: "192.168.1.32",
+		Address: "https://192.168.1.32:53843", Fingerprint: identity.Fingerprint(publicKey), PublicKey: publicKey, Status: "offline", Access: "allowed",
+	}
+	if err := dataStore.UpsertDevice(device); err != nil {
+		t.Fatal(err)
+	}
+	printer := model.Printer{
+		ID: "remote_offline_printer", DisplayName: "Remote Canon", HostDeviceID: device.ID, Status: "offline",
+		Address: device.Address, IPPURI: "ipp://127.0.0.1:53845/ipp-bridge/dev_offline_host/remote_offline_printer", RemoteToken: "capability-token",
+	}
+	if err := dataStore.UpsertRemotePrinters(device, []model.Printer{printer}); err != nil {
+		t.Fatal(err)
+	}
+	server.remote = &http.Client{Transport: handlerTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})}}
+
+	request := httptest.NewRequest(http.MethodPost, "/v1/printers/remote_offline_printer/install", nil)
+	request.Header.Set("Authorization", "Bearer local-test-token")
+	recorder := httptest.NewRecorder()
+	server.LocalHandler("local-test-token").ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusServiceUnavailable || !strings.Contains(recorder.Body.String(), `"code":"printer_connection_unavailable"`) {
+		t.Fatalf("unreachable host returned %d: %s", recorder.Code, recorder.Body.String())
+	}
+	if system.installedName != "" {
+		t.Fatalf("native queue was created before the host preflight succeeded: %#v", system)
+	}
+}
+
+func TestRemotePrinterInstallRollsBackUnverifiedQueue(t *testing.T) {
+	server, dataStore, _, system := setupServer(t)
+	publicKey, _, err := identity.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := model.Device{
+		ID: "dev_verify_host", OwnerName: "Remote Owner", Hostname: "REMOTE-04", IP: "192.168.1.33",
+		Address: "https://192.168.1.33:53843", Fingerprint: identity.Fingerprint(publicKey), PublicKey: publicKey, Status: "online", Access: "allowed",
+	}
+	if err := dataStore.UpsertDevice(device); err != nil {
+		t.Fatal(err)
+	}
+	printer := model.Printer{
+		ID: "remote_verify_printer", DisplayName: "Remote Canon", HostDeviceID: device.ID, Status: "ready",
+		Address: device.Address, IPPURI: "ipp://127.0.0.1:53845/ipp-bridge/dev_verify_host/remote_verify_printer", RemoteToken: "capability-token",
+	}
+	if err := dataStore.UpsertRemotePrinters(device, []model.Printer{printer}); err != nil {
+		t.Fatal(err)
+	}
+	allowRemotePrinterPreflight(t, server)
+	system.installed = false
+
+	request := httptest.NewRequest(http.MethodPost, "/v1/printers/remote_verify_printer/install", nil)
+	request.Header.Set("Authorization", "Bearer local-test-token")
+	recorder := httptest.NewRecorder()
+	server.LocalHandler("local-test-token").ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusBadGateway || !strings.Contains(recorder.Body.String(), `"code":"queue_verification_failed"`) {
+		t.Fatalf("unverified queue returned %d: %s", recorder.Code, recorder.Body.String())
+	}
+	if system.removedName != "RelayPrint_Remote_123456" {
+		t.Fatalf("unverified native queue was not rolled back: %#v", system)
 	}
 }
 

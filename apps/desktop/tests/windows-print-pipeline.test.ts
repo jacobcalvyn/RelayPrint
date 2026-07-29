@@ -16,6 +16,12 @@ describe("Windows print pipeline", () => {
     expect(bridge).toContain("timingSafeEqual");
     expect(bridge).toContain("realpath(this.spoolDir)");
     expect(bridge).toContain("printWindow.webContents.print");
+    expect(bridge).toContain("capturePage(undefined");
+    expect(bridge).toContain("frameLooksUniformlyDark");
+    expect(bridge).toContain("uniformly dark frame");
+    expect(bridge).toContain("paintWhenInitiallyHidden: true");
+    expect(bridge).toContain('backgroundColor: "#ffffff"');
+    expect(bridge).toContain("backgroundThrottling: false");
     expect(printTicket).not.toContain("usePrinterDefaultPageSize: true");
   });
 
@@ -35,11 +41,12 @@ describe("Windows print pipeline", () => {
       deviceName: "Zebra",
       pageSize: { width: 100_000, height: 150_000 },
       landscape: true,
-      duplexMode: "shortEdge",
-      color: false,
-      dpi: { horizontal: 203, vertical: 203 },
+      printBackground: false,
     });
     expect(options).not.toHaveProperty("usePrinterDefaultPageSize");
+    expect(options).not.toHaveProperty("duplexMode");
+    expect(options).not.toHaveProperty("color");
+    expect(options).not.toHaveProperty("dpi");
   });
 
   it("uses the physical printer default only when no page size is selected", () => {

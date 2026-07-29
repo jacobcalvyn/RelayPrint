@@ -51,4 +51,15 @@ describe("desktop information hierarchy", () => {
     expect(app).toContain('<PairingCode pin={state.self.pairingPin}');
     expect(app).not.toContain('view === "computers" || view === "devices" ? <PairingCode');
   });
+
+  it("presents one product version and keeps component identity diagnostic", () => {
+    expect(app).toContain('className="sidebar-version"');
+    expect(app).toContain("RelayPrint v{productVersion}");
+    expect(settings).toContain('className="product-version-summary"');
+    expect(settings).toContain("Technical details");
+    expect(settings).toContain("Background service");
+    expect(settings).toContain("Update incomplete");
+    expect(settings).not.toContain("<dt>Application</dt>");
+    expect(settings).not.toContain("<dt>Agent</dt>");
+  });
 });

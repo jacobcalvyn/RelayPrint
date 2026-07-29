@@ -10,6 +10,7 @@ import { buildWindowsPrintOptions, normalizePrintTicket, type PrintTicket } from
 const maxBodyBytes = 16 * 1024;
 const maxDocumentBytes = 100 * 1024 * 1024;
 const renderTimeoutMs = 20_000;
+const renderPreparationTimeoutMs = 10_000;
 
 type PrintRequest = {
   printerName: string;
@@ -145,7 +146,10 @@ export class WindowsPrintBridge {
       width: 800,
       height: 900,
       show: false,
+      paintWhenInitiallyHidden: true,
+      backgroundColor: "#ffffff",
       webPreferences: {
+        backgroundThrottling: false,
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
@@ -164,7 +168,11 @@ export class WindowsPrintBridge {
         copies: payload.copies,
       });
       await printWindow.loadURL(pathToFileURL(payload.filePath).toString());
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, 250));
+      await preparePDFForPrint(printWindow);
+      this.logger.info("print_render_ready", {
+        printerName: payload.printerName,
+        documentId: basename(payload.filePath),
+      });
       await new Promise<void>((resolvePrint, rejectPrint) => {
         const timeout = setTimeout(() => rejectPrint(new Error("Windows PDF rendering timed out")), renderTimeoutMs);
         printWindow.webContents.print(buildWindowsPrintOptions(payload), (success, failureReason) => {
@@ -189,6 +197,59 @@ export class WindowsPrintBridge {
     response.writeHead(status);
     response.end(JSON.stringify(payload));
   }
+}
+
+async function preparePDFForPrint(printWindow: BrowserWindow): Promise<void> {
+  const preparation = (async () => {
+    // capturePage temporarily makes hidden contents visible to Chromium's
+    // compositor. This prevents printing the PDF viewer before its first frame.
+    const firstFrame = await printWindow.webContents.capturePage(undefined, {
+      stayHidden: true,
+      stayAwake: true,
+    });
+    if (firstFrame.isEmpty()) {
+      throw new Error("Windows PDF renderer did not produce a frame");
+    }
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, frameLooksUniformlyDark(firstFrame) ? 900 : 350));
+    const settledFrame = await printWindow.webContents.capturePage(undefined, {
+      stayHidden: true,
+      stayAwake: true,
+    });
+    if (settledFrame.isEmpty()) {
+      throw new Error("Windows PDF renderer lost its frame");
+    }
+    if (frameLooksUniformlyDark(settledFrame)) {
+      throw new Error("Windows PDF renderer produced a uniformly dark frame");
+    }
+  })();
+  let timeout: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      preparation,
+      new Promise<never>((_resolve, reject) => {
+        timeout = setTimeout(() => reject(new Error("Windows PDF renderer did not become ready")), renderPreparationTimeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+}
+
+function frameLooksUniformlyDark(frame: Electron.NativeImage): boolean {
+  const { width, height } = frame.getSize();
+  const bitmap = frame.toBitmap();
+  if (width < 1 || height < 1 || bitmap.length < width * height * 4) return true;
+  const step = Math.max(1, Math.floor(Math.sqrt((width * height) / 4_096)));
+  let samples = 0;
+  let dark = 0;
+  for (let y = 0; y < height; y += step) {
+    for (let x = 0; x < width; x += step) {
+      const offset = (y * width + x) * 4;
+      if (Math.max(bitmap[offset], bitmap[offset + 1], bitmap[offset + 2]) < 16) dark += 1;
+      samples += 1;
+    }
+  }
+  return samples > 0 && dark / samples >= 0.995;
 }
 
 async function readBody(request: IncomingMessage): Promise<string> {

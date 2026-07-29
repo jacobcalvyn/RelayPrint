@@ -62,6 +62,12 @@ function setAgentRuntimeStatus(status: AgentRuntimeStatus): void {
   updateTrayMenu();
 }
 
+function startAgentInBackground(source: string): void {
+  void agent.start().catch((error) => {
+    logger.error("agent_background_start_failed", { source, error: errorMessage(error) });
+  });
+}
+
 function showMainWindow(): void {
   startHidden = false;
   if (!mainWindow || mainWindow.isDestroyed()) {
@@ -246,7 +252,6 @@ async function createWindow(showWhenReady = !startHidden, recoveryAttempts = 0):
     showMainWindow();
     return;
   }
-  await agent.start();
   const createdWindow = new BrowserWindow({
     width: 1360,
     height: 860,
@@ -533,7 +538,7 @@ ipcMain.handle("app:copy-version-info", (event, value: unknown) => {
   }
   const summary = [
     `RelayPrint ${app.getVersion()}`,
-    `Agent ${agent.version}`,
+    `Background service ${agent.version}`,
     `LAN protocol ${agent.protocolVersion}`,
     `Build ${agent.commit}`,
     `${process.platform} ${process.arch}`,
@@ -607,6 +612,7 @@ if (singleInstanceLock) app.whenReady().then(async () => {
   } catch (error) {
     logger.error("print_bridge_start_failed", { error: errorMessage(error) });
   }
+  startAgentInBackground("app_ready");
   await createWindow();
   app.on("activate", showMainWindow);
 }).catch((error) => {

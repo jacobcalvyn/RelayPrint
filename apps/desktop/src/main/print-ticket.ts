@@ -23,7 +23,9 @@ export function buildWindowsPrintOptions(payload: WindowsPrintPayload): WebConte
   const options: WebContentsPrintOptions = {
     silent: true,
     deviceName: payload.printerName,
-    printBackground: true,
+    // PDF page content is not a web-page background. Leaving this disabled
+    // prevents Chromium's dark PDF viewer surface from reaching vendor drivers.
+    printBackground: false,
     copies: payload.copies,
   };
   if (hasPageSize) {
@@ -34,19 +36,9 @@ export function buildWindowsPrintOptions(payload: WindowsPrintPayload): WebConte
   if (ticket.orientation === 3 || ticket.orientation === 4) {
     options.landscape = ticket.orientation === 4;
   }
-  if (ticket.sides) {
-    options.duplexMode = ticket.sides === "two-sided-short-edge"
-      ? "shortEdge"
-      : ticket.sides === "two-sided-long-edge"
-        ? "longEdge"
-        : "simplex";
-  }
-  if (ticket.colorMode) {
-    options.color = ticket.colorMode !== "monochrome";
-  }
-  if (ticket.resolutionDpi) {
-    options.dpi = { horizontal: ticket.resolutionDpi, vertical: ticket.resolutionDpi };
-  }
+  // Let the physical Windows queue own color, duplex, quality, and DPI.
+  // Chromium overrides for these driver settings are inconsistent across
+  // vendor drivers and can turn an otherwise valid PDF into a black raster.
   return options;
 }
 

@@ -5,13 +5,23 @@ import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 
 const root = resolve(import.meta.dirname, "../../..");
+const rootManifest = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8"));
 const desktop = JSON.parse(readFileSync(resolve(root, "apps/desktop/package.json"), "utf8"));
+const lockfile = JSON.parse(readFileSync(resolve(root, "package-lock.json"), "utf8"));
 const releaseWorkflow = readFileSync(resolve(root, ".github/workflows/release.yml"), "utf8");
 const verifyRelease = readFileSync(resolve(root, "scripts/verify-release.mjs"), "utf8");
 const releaseNotes = readFileSync(resolve(root, "scripts/generate-release-notes.mjs"), "utf8");
 const releaseConfig = readFileSync(resolve(root, ".github/release.yml"), "utf8");
 
 describe("release packaging", () => {
+  it("uses one synchronized prerelease version across the release unit", () => {
+    expect(rootManifest.version).toMatch(/^\d+\.\d+\.\d+-alpha\.\d+$/);
+    expect(desktop.version).toBe(rootManifest.version);
+    expect(lockfile.version).toBe(rootManifest.version);
+    expect(lockfile.packages[""].version).toBe(rootManifest.version);
+    expect(lockfile.packages["apps/desktop"].version).toBe(rootManifest.version);
+  });
+
   it("bundles the project legal documents", () => {
     expect(desktop.build.extraResources).toEqual(
       expect.arrayContaining([

@@ -61,6 +61,13 @@ func TestRelayPrintQueueOwnershipPrefix(t *testing.T) {
 	}
 }
 
+func TestWindowsPrinterEnumerationFilterExcludesRelayPrintQueues(t *testing.T) {
+	filter := powershellNonRelayPrintQueueFilter("$_.Name")
+	if !strings.Contains(filter, "StartsWith('RelayPrint_')") || !strings.Contains(filter, "StartsWith('RelayPrint - ')") {
+		t.Fatalf("Windows printer filter does not exclude every RelayPrint queue prefix: %q", filter)
+	}
+}
+
 func TestWindowsRemoteQueueNameIsReadableAndBounded(t *testing.T) {
 	got := windowsRemoteQueueName(strings.Repeat("Zebra ZD220 ", 10), "ipp://192.168.1.10:53843/ipp/zebra/token")
 	if len([]rune(got)) > 63 || !strings.HasPrefix(got, "RelayPrint - Zebra") || strings.Contains(got, "Shared by") {

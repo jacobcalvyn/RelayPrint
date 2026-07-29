@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ChevronRight, Network, Plus, RefreshCw, Trash2, Wifi } from "lucide-react";
+import { ChevronRight, Network, Plus, RefreshCw, Wifi } from "lucide-react";
 import type { ActionRunner } from "../../app/types";
 import { Avatar } from "../../components/Entity";
 import { formatRelativeTime, statusLabel } from "../../format";
@@ -10,6 +10,8 @@ export function ComputersView({ state, busy, runAction }: { state: AgentState; b
   const [pins, setPins] = useState<Record<string, string>>({});
   const [manualAddress, setManualAddress] = useState("");
   const local: Device = { id: state.self.id, ownerName: state.self.ownerName, hostname: state.self.hostname, ip: "Local", address: "", fingerprint: state.self.fingerprint, status: "online", access: "allowed", printerIds: state.printers.filter((printer) => printer.source === "local").map((printer) => printer.id), lastSeen: new Date().toISOString() };
+  const connectedDevices = state.devices.filter((device) => device.access === "allowed");
+  const nearbyDevices = state.devices.filter((device) => device.access === "discovered");
   const onlineComputers = state.devices.filter((device) => device.status === "online").length;
   const printerCountFor = (device: Device) => device.id === state.self.id
     ? state.printers.filter((printer) => printer.source === "local").length
@@ -31,10 +33,6 @@ export function ComputersView({ state, busy, runAction }: { state: AgentState; b
           <input value={pins[device.id] ?? ""} onChange={(event) => setPins((current) => ({ ...current, [device.id]: event.target.value.replace(/\D/g, "").slice(0, 6) }))} inputMode="numeric" placeholder="Pairing code" aria-label={`Pairing code for ${device.ownerName}`} />
           <button className="secondary-button" disabled={busy || (pins[device.id] ?? "").length !== 6}>Pair</button>
         </form>
-        <button className="text-button danger-text remove-discovered-device" disabled={busy} onClick={() => {
-          const confirmed = window.confirm(`Remove ${device.ownerName}? You can find this computer again when it is online.`);
-          if (confirmed) void runAction({ path: `/v1/devices/${device.id}/forget`, method: "POST" }, "Computer removed");
-        }}><Trash2 size={13} /> Remove</button>
       </div> : <span className={`last-seen ${device.status === "reconnect_required" ? "warning-text" : ""}`}>{isSelf ? null : device.status === "online" ? "Online" : device.status === "reconnect_required" ? "Reconnection required" : formatRelativeTime(device.lastSeen)}</span>}
     </div>;
   };
@@ -45,7 +43,8 @@ export function ComputersView({ state, busy, runAction }: { state: AgentState; b
       <button className="text-button" disabled={busy} onClick={() => void runAction({ path: "/v1/network/discover", method: "POST" }, "Looking for computers")}><RefreshCw className={busy ? "spin" : ""} size={14} /> Scan now</button>
     </div>
     <div className="computer-section"><div className="section-label"><span>This computer</span></div><div className="table-list">{renderComputer(local)}</div></div>
-    <div className="computer-section"><div className="section-label"><span>Printer hosts</span><span>{state.devices.length}</span></div>{state.devices.length > 0 ? <div className="table-list">{state.devices.map(renderComputer)}</div> : <div className="computer-section-empty">No printer hosts found yet.</div>}</div>
+    <div className="computer-section"><div className="section-label"><span>Connected computers</span><span>{connectedDevices.length}</span></div>{connectedDevices.length > 0 ? <div className="table-list">{connectedDevices.map(renderComputer)}</div> : <div className="computer-section-empty">No computers are connected yet.</div>}</div>
+    <div className="computer-section"><div className="section-label"><span>Nearby computers</span><span>{nearbyDevices.length}</span></div>{nearbyDevices.length > 0 ? <div className="table-list">{nearbyDevices.map(renderComputer)}</div> : <div className="computer-section-empty">No nearby computers found.</div>}</div>
     <details className="manual-device-disclosure">
       <summary><span><strong>Can’t find a computer?</strong><small>Add it using its network address.</small></span><ChevronRight size={16} /></summary>
       <form className="manual-device-form" onSubmit={(event) => { event.preventDefault(); const address = manualAddress.trim(); if (address) void runAction({ path: "/v1/devices/probe", method: "POST", body: { address } }, "Computer found. Enter its pairing code."); }}>

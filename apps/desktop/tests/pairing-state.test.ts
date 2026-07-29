@@ -27,9 +27,12 @@ describe("pairing state presentation", () => {
     expect(devices).toContain("<Trash2 size={14} /> Forget");
   });
 
-  it("allows a discovery-only computer to be removed without pairing", () => {
-    expect(computers).toContain("Remove ${device.ownerName}?");
-    expect(computers).toContain("You can find this computer again when it is online.");
-    expect(computers).toContain('className="text-button danger-text remove-discovered-device"');
+  it("separates nearby discoveries from connected computers without offering forget", () => {
+    expect(computers).toContain('device.access === "allowed"');
+    expect(computers).toContain('device.access === "discovered"');
+    expect(computers).toContain("<span>Connected computers</span>");
+    expect(computers).toContain("<span>Nearby computers</span>");
+    expect(computers).not.toContain("/forget");
+    expect(computers).not.toContain("Remove ${device.ownerName}?");
   });
 });

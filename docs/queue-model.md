@@ -2,7 +2,7 @@
 
 The printer host is authoritative for every RelayPrint job. A client operating-system queue submits IPP operations to a loopback-only bridge. That bridge forwards them to the paired host over pinned TLS, and the host records, authorizes, spools, submits, monitors, and cancels the job. Capability tokens remain encrypted in RelayPrint storage and never appear in the operating-system queue URI.
 
-Each admitted job also stores a validated print ticket containing media name and dimensions, orientation, sides, color mode, quality, and resolution. The ticket survives Create-Job/Send-Document and agent restarts. RelayPrint rejects values that the current host profile or native adapter cannot honor rather than reporting success after silently changing the output.
+Each admitted job also stores a validated print ticket containing media name and dimensions, orientation, sides, color mode, quality, and resolution. The ticket survives Create-Job/Send-Document and agent restarts. RelayPrint rejects values that the current host profile or native adapter cannot honor rather than reporting success after silently changing the output. Windows advertises only the physical queue's current color, duplex, and DPI defaults; those raster controls stay driver-owned while RelayPrint applies page size and orientation.
 
 ## Visibility and privacy
 

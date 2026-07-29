@@ -291,6 +291,10 @@ func isRelayPrintQueue(name string) bool {
 	return strings.HasPrefix(name, "RelayPrint_") || strings.HasPrefix(name, "RelayPrint - ")
 }
 
+func powershellNonRelayPrintQueueFilter(value string) string {
+	return "(-not ([string]" + value + ").StartsWith('RelayPrint_') -and -not ([string]" + value + ").StartsWith('RelayPrint - '))"
+}
+
 func parseCUPSRequestID(output string) string {
 	const marker = "request id is "
 	index := strings.Index(output, marker)
